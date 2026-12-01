@@ -226,6 +226,14 @@ extern cvar_t	nv1_worldsubdiv;
 extern cvar_t	nv1_skylayers;
 extern cvar_t	nv1_hwbeta;
 extern cvar_t	nv1_cull;
+extern cvar_t	nv1_surfcache;
+extern cvar_t	nv1_cacheclip;
+extern int	nv1_c_hits, nv1_c_misses;
+int  NV1_FreeKB (void);
+void NV1_CacheNewMap (void);
+void NV1_SurfaceBetas (int *beta);
+qboolean NV1_DrawCachedPolygon (nv1vert_t *v, int n, nv1texture_t *tex,
+	qboolean lit, void **slots, int key);
 extern cvar_t	nv1_occlude;
 extern int	nv1_c_occfaces, nv1_c_occboxes;
 qboolean NV1_OcclBegin (void);

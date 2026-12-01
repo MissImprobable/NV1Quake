@@ -468,3 +468,9 @@ void NV1_EndRendering (void)
  */
 	Sbar_Changed ();
 }
+
+/* no cheap answer under an extender: take the smallest cache */
+int NV1_FreeKB (void)
+{
+	return 0;
+}

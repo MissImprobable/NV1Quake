@@ -42,6 +42,7 @@ typedef struct nv1poly_s
 	struct nv1poly_s	*next;
 	struct nv1poly_s	*chain;
 	int			numverts;
+	void			**slots;	/* same layout as nv1_rsurf.c */
 	float			verts[4][7];
 } nv1poly_t;
 

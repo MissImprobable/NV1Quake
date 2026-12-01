@@ -56,6 +56,7 @@ typedef struct nv1poly_s
 	struct nv1poly_s	*next;
 	struct nv1poly_s	*chain;
 	int			numverts;
+	void			**slots;	/* cached patches, or NULL */
 	float			verts[4][7];	/* variable sized: xyz s t ls lt */
 } nv1poly_t;
 
@@ -271,6 +272,25 @@ static int NV1_BuildSurfaceVerts (msurface_t *fa, nv1poly_t *p,
 
 /*
 ================
+NV1_SurfaceBetas
+
+The light at the vertices of the polygon being cached.
+================
+*/
+static msurface_t	*beta_surf;
+static nv1poly_t	*beta_poly;
+
+void NV1_SurfaceBetas (int *beta)
+{
+	int	i;
+
+	for (i = 0 ; i < beta_poly->numverts ; i++)
+		beta[i] = NV1_SampleLightmap (beta_surf, beta_poly->verts[i][5],
+			beta_poly->verts[i][6]);
+}
+
+/*
+================
 R_RenderBrushPoly
 ================
 */
@@ -280,8 +300,8 @@ void R_RenderBrushPoly (msurface_t *fa)
 	nv1texture_t	*tex;
 	nv1vert_t	verts[MAX_SURFVERTS];
 	nv1poly_t	*p;
-	int		n;
-	qboolean	lit;
+	int		i, n, key;
+	qboolean	lit, cache;
 
 	c_brush_polys++;
 
@@ -305,8 +325,42 @@ void R_RenderBrushPoly (msurface_t *fa)
 
 	lit = (nv1_lightmap.value != 0) && !r_fullbright.value;
 
+/*
+ * Cached unless a dynamic light is on it.  The key is everything the stored
+ * light depends on: the current value of each of the face's light styles.
+ */
+	cache = (nv1_surfcache.value != 0 && !nv1_hwbeta.value && !tex->alpha);
+	if (lit && r_dynamic.value && fa->dlightbits && fa->dlightframe == r_framecount)
+		cache = false;
+
+	key = lit;
+	if (lit)
+		for (n = 0 ; n < MAXLIGHTMAPS && fa->styles[n] != 255 ; n++)
+			key = key * 1021 + d_lightstylevalue[fa->styles[n]] + 1;
+
 	for (p = (nv1poly_t *)fa->polys ; p ; p = p->next)
 	{
+		if (cache && p->slots && p->numverts <= MAX_SURFVERTS)
+		{
+			n = NV1_BuildSurfaceVerts (fa, p, tex, verts, MAX_SURFVERTS, false);
+			if (n < 3)
+				continue;
+			beta_surf = fa;
+			beta_poly = p;
+			if (NV1_DrawCachedPolygon (verts, n, tex, lit, p->slots, key))
+				continue;
+			if (lit)
+			{
+				int	beta[MAX_SURFVERTS];
+
+				NV1_SurfaceBetas (beta);
+				for (i = 0 ; i < n ; i++)
+					verts[i].beta = beta[i];
+			}
+			NV1_DrawPolygon (verts, n, tex, lit);
+			continue;
+		}
+
 		n = NV1_BuildSurfaceVerts (fa, p, tex, verts, MAX_SURFVERTS, lit);
 		if (n >= 3)
 			NV1_DrawPolygon (verts, n, tex, lit);
@@ -911,6 +965,7 @@ static void NV1_EmitSubPoly (int numverts, float *verts)
 	poly->next = (struct nv1poly_s *)fa->polys;
 	fa->polys = (glpoly_t *)poly;
 	poly->numverts = numverts;
+	poly->slots = (void **)Hunk_Alloc (((numverts >> 1) + 1) * sizeof(void *));
 
 	for (i = 0 ; i < numverts ; i++, verts += 3)
 	{
@@ -1090,6 +1145,7 @@ void GL_BuildLightmaps (void)
 
 	r_framecount = 1;		/* no dlightcache */
 	R_OcclNewMap ();
+	NV1_CacheNewMap ();
 
 	for (j = 1 ; j < MAX_MODELS ; j++)
 	{

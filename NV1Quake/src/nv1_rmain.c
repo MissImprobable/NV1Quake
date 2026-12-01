@@ -632,6 +632,197 @@ static const float nv1_invpow[9] =
 };
 
 /*
+=============================================================================
+
+  surface cache
+
+  The lit texels of a wall patch depend on its texture, its light and the size
+  of its grid, not on where it is seen from.  They are kept, as the software
+  renderer keeps its surfaces, in one block of fixed size used as a ring: when
+  it is full the oldest entries go, and nothing ever grows.
+
+=============================================================================
+*/
+
+/* kilobytes; -1 picks a sixteenth of the free memory, 256 to 1024.  0 is off */
+cvar_t	nv1_surfcache = {"nv1_surfcache", "-1", true};
+/* least visible share for a polygon over the screen edge to be cached; 0 never */
+cvar_t	nv1_cacheclip = {"nv1_cacheclip", "0"};
+
+typedef struct surfentry_s
+{
+	struct surfentry_s	*next;
+	struct surfentry_s	**owner;	/* NULL when free */
+	int			size;		/* with this header */
+	int			key;		/* light */
+	int			shape;		/* grid size and corner order */
+	nv1texture_t		*tex;
+	int			pad[2];
+} surfentry_t;
+
+static byte		*sc_mem;
+static int		sc_size;
+static surfentry_t	*sc_rover;
+int			nv1_c_hits, nv1_c_misses, nv1_c_hittexels;
+
+/* the polygon being drawn, NULL when it is not to be cached */
+static surfentry_t	**sc_slots, **sc_slot;
+static int		sc_key, sc_rot;
+static nv1proj_t	*sc_proj;
+static int		sc_numproj;
+static qboolean		sc_lit;		/* betas are filled in */
+
+static void NV1_CacheReset (void)
+{
+	surfentry_t	*e = (surfentry_t *)sc_mem;
+
+	sc_rover = NULL;
+	if (!e)
+		return;
+	memset (e, 0, sizeof(*e));
+	e->size = sc_size;
+	sc_rover = e;
+}
+
+/* light is only looked up once something really has to be drawn */
+static void NV1_CacheLight (void)
+{
+	int	i, beta[MAX_CLIPVERTS + 1];
+
+	NV1_SurfaceBetas (beta);
+	for (i = 0 ; i < sc_numproj ; i++)
+		sc_proj[i].beta = beta[i];
+	sc_lit = true;
+}
+
+/* palette changed: the owners are alive and have to be told */
+static void NV1_CacheFlush (void)
+{
+	surfentry_t	*e;
+
+	for (e = (surfentry_t *)sc_mem ; e ; e = e->next)
+		if (e->owner)
+			*e->owner = NULL;
+	NV1_CacheReset ();
+}
+
+/*
+================
+NV1_CacheNewMap
+
+The polygons that owned the entries are gone with the old map's memory, so
+they must not be touched.
+================
+*/
+void NV1_CacheNewMap (void)
+{
+	int	kb = (int)nv1_surfcache.value;
+
+	if (kb < 0)
+	{
+		kb = NV1_FreeKB ();
+		kb = (sc_mem ? kb + sc_size / 1024 : kb) / 16;
+		if (kb < 256) kb = 256;
+		if (kb > 1024) kb = 1024;
+		kb &= ~63;	/* do not reallocate over every small change */
+	}
+	if (kb > 65536)
+		kb = 65536;
+
+	if (kb * 1024 != sc_size)
+	{
+		if (sc_mem)
+			free (sc_mem);
+		sc_mem = NULL;
+		sc_size = 0;
+
+		for ( ; kb >= 64 ; kb >>= 1)
+		{
+			sc_mem = (byte *)malloc (kb * 1024);
+			if (sc_mem)
+			{
+				sc_size = kb * 1024;
+				break;
+			}
+		}
+		Con_DPrintf ("NV1: %d KB surface cache\n", sc_size / 1024);
+	}
+
+	NV1_CacheReset ();
+}
+
+static surfentry_t *NV1_CacheAlloc (int bytes, surfentry_t **owner)
+{
+	surfentry_t	*e, *n;
+	int		size = (bytes + (int)sizeof(surfentry_t) + 7) & ~7;
+
+	if (!sc_mem || size > (sc_size >> 2))
+		return NULL;
+
+	if (!sc_rover || (byte *)sc_rover - sc_mem > sc_size - size)
+		sc_rover = (surfentry_t *)sc_mem;
+
+	e = sc_rover;
+	if (e->owner)
+		*e->owner = NULL;
+
+/* swallow neighbours until it is big enough */
+	while (e->size < size)
+	{
+		n = e->next;
+		if (n->owner)
+			*n->owner = NULL;
+		e->size += n->size;
+		e->next = n->next;
+	}
+
+	if (e->size - size > 128)
+	{
+		n = (surfentry_t *)((byte *)e + size);
+		n->size = e->size - size;
+		n->next = e->next;
+		n->owner = NULL;
+		e->next = n;
+		e->size = size;
+	}
+
+	sc_rover = e->next;
+	e->owner = owner;
+	*owner = e;
+	return e;
+}
+
+#ifdef NV1_STREAM
+/* everything a patch needs before its texels; returns the room left */
+static int NV1_PatchHeader (NvSubchannel *sub, Nvu1Pt16 *cp, int hpow, int wpow,
+	int alphatex)
+{
+	int	room;
+
+	while (BufferSwitched.status == NV_STATUS_IN_PROGRESS)
+		;
+	while ((room = (sub->control.free & 0x7f) >> 2) < 11)
+		nv1_c_polls++;
+	nv1_c_polls++;
+
+	sub->control.object = NV_RENDER_TEXTURE_QUADRATIC +
+		((dbpipe_hidden_buffer + (alphatex ? 3 : 1)) << 16);
+	sub->renderTextureQuadratic.SubdivideIn =
+		(wpow << 4) | hpow | NV_QTM_NO_GAP_FILLING;
+	sub->renderTextureQuadratic.ControlPointOut.y0_x0 = *(U032 *)&cp[0];
+	sub->renderTextureQuadratic.ControlPointOut.y1_x1 = *(U032 *)&cp[1];
+	sub->renderTextureQuadratic.ControlPointOut.y2_x2 = *(U032 *)&cp[2];
+	sub->renderTextureQuadratic.ControlPointOut.y3_x3 = *(U032 *)&cp[3];
+	sub->renderTextureQuadratic.ControlPointOut.y4_x4 = *(U032 *)&cp[4];
+	sub->renderTextureQuadratic.ControlPointOut.y5_x5 = *(U032 *)&cp[5];
+	sub->renderTextureQuadratic.ControlPointOut.y6_x6 = *(U032 *)&cp[6];
+	sub->renderTextureQuadratic.ControlPointOut.y7_x7 = *(U032 *)&cp[7];
+	sub->renderTextureQuadratic.ControlPointOut.y8_x8 = *(U032 *)&cp[8];
+	return room - 11;
+}
+#endif
+
+/*
 ================
 NV1_SubmitPatch
 
@@ -655,6 +846,7 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 	int		sL, tL, sR, tR, dsL, dtL, dsR, dtR;
 	int		lL, lR, dlL, dlR;
 	float		k1;
+	surfentry_t	*ce;
 #ifdef NV1_STREAM
 	NvSubchannel	*sub = NULL;
 #endif
@@ -803,39 +995,54 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		c->beta >= 31744 && d->beta >= 31744)
 		foldlight = 0;		/* full bright, nothing to scale */
 	if (nv1_palettedirty)
+	{
 		NV1_BuildLitTable ();
+		NV1_CacheFlush ();
+	}
+
+	ce = NULL;
+	if (sc_slots && !alphatex && !nv1_hwbeta.value)
+	{
+		i = hpow | (wpow << 4) | (sc_rot << 8);
+
+		ce = *sc_slot;
+		if (ce && ce->key == sc_key && ce->shape == i && ce->tex == tex)
+		{
+			nv1_c_hits++;
+			nv1_c_hittexels += nmaj * nmin;
+			goto cached;
+		}
+
+		nv1_c_misses++;
+		if (!sc_lit)
+		{
+			NV1_CacheLight ();
+			foldlight = lit && !(a->beta >= 31744 && b->beta >= 31744 &&
+				c->beta >= 31744 && d->beta >= 31744);
+		}
+
+		if (!ce || ce->shape != i)
+			ce = NV1_CacheAlloc (nmaj * nmin * 2, sc_slot);
+		if (ce)
+		{
+			ce->key = sc_key;
+			ce->shape = i;
+			ce->tex = tex;
+		}
+	}
 	table = nv1_littable[alphatex ? 1 : 0];
 
-	dst = (U032 *)nv1_grid;
+	dst = ce ? (U032 *)(ce + 1) : (U032 *)nv1_grid;
 	dststep = 1;
 	room = 0x7fffffff;
 
 #ifdef NV1_STREAM
-	if (nv1_stream.value && !nv1_nosubmit.value &&
+	if (!ce && nv1_stream.value && !nv1_nosubmit.value &&
 		(alphatex || !lit || !nv1_hwbeta.value))
 	{
 		sub = &nvio.channel->subchannel[0];
 
-		while (BufferSwitched.status == NV_STATUS_IN_PROGRESS)
-			;
-		while ((room = (sub->control.free & 0x7f) >> 2) < 11)
-			nv1_c_polls++;
-		nv1_c_polls++;
-
-		sub->control.object = NV_RENDER_TEXTURE_QUADRATIC +
-			((dbpipe_hidden_buffer + (alphatex ? 3 : 1)) << 16);
-		sub->renderTextureQuadratic.SubdivideIn =
-			(wpow << 4) | hpow | NV_QTM_NO_GAP_FILLING;
-		sub->renderTextureQuadratic.ControlPointOut.y0_x0 = *(U032 *)&cp[0];
-		sub->renderTextureQuadratic.ControlPointOut.y1_x1 = *(U032 *)&cp[1];
-		sub->renderTextureQuadratic.ControlPointOut.y2_x2 = *(U032 *)&cp[2];
-		sub->renderTextureQuadratic.ControlPointOut.y3_x3 = *(U032 *)&cp[3];
-		sub->renderTextureQuadratic.ControlPointOut.y4_x4 = *(U032 *)&cp[4];
-		sub->renderTextureQuadratic.ControlPointOut.y5_x5 = *(U032 *)&cp[5];
-		sub->renderTextureQuadratic.ControlPointOut.y6_x6 = *(U032 *)&cp[6];
-		sub->renderTextureQuadratic.ControlPointOut.y7_x7 = *(U032 *)&cp[7];
-		sub->renderTextureQuadratic.ControlPointOut.y8_x8 = *(U032 *)&cp[8];
-		room -= 11;
+		room = NV1_PatchHeader (sub, cp, hpow, wpow, alphatex);
 		dst = &sub->renderTextureQuadratic.Color[0];
 		dststep = 0;
 	}
@@ -943,12 +1150,48 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		sR += dsR;	tR += dtR;	lR += dlR;
 	}
 
+cached:
 #ifdef NV1_STREAM
 	if (sub)
 		return;
 #endif
 	if (nv1_nosubmit.value)
 		return;
+
+	if (ce)
+	{
+#ifdef NV1_STREAM
+		if (nv1_stream.value)
+		{
+			U032	*from = (U032 *)(ce + 1);
+			int	left = (nmaj * nmin) >> 1;
+
+			sub = (NvSubchannel *)&nvio.channel->subchannel[0];
+			room = NV1_PatchHeader (sub, cp, hpow, wpow, 0);
+			dst = &sub->renderTextureQuadratic.Color[0];
+
+			while (left)
+			{
+				while (!room)
+				{
+					room = (sub->control.free & 0x7f) >> 2;
+					nv1_c_polls++;
+					if (!room) nv1_c_stalls++;
+				}
+				i = (room < left) ? room : left;
+				room -= i;
+				left -= i;
+				do
+				{
+					*dst = *from++;
+				} while (--i);
+			}
+			return;
+		}
+#endif
+		NVLIB_DrawQTexQuad ((U032 *)(ce + 1), wpow, hpow, cp);
+		return;
+	}
 
 /*
  * Cut-out textures go through the ARGB1555 entry points, where bit 15 of each
@@ -999,11 +1242,20 @@ static void NV1_SubmitTriangle (nv1proj_t *v0, nv1proj_t *v1, nv1proj_t *v2,
 	l2 = dx * dx + dy * dy;			/* edge 2-0, opposite v1 */
 
 	if (l0 >= l1 && l0 >= l2)
+	{
+		sc_rot = 0;
 		NV1_SubmitPatch (v0, v1, v2, v2, tex, lit);
+	}
 	else if (l1 >= l2)
+	{
+		sc_rot = 1;
 		NV1_SubmitPatch (v1, v2, v0, v0, tex, lit);
+	}
 	else
+	{
+		sc_rot = 2;
 		NV1_SubmitPatch (v2, v0, v1, v1, tex, lit);
+	}
 }
 
 /*
@@ -1019,11 +1271,101 @@ static void NV1_SubmitFan (nv1proj_t *p, int n, nv1texture_t *tex, qboolean lit)
 {
 	int	i;
 
+	sc_slot = sc_slots;
+
 	for (i = 1 ; i + 2 < n ; i += 2)
+	{
+		sc_rot = 3;
 		NV1_SubmitPatch (&p[0], &p[i], &p[i + 1], &p[i + 2], tex, lit);
+		if (sc_slots)
+			sc_slot++;
+	}
 
 	if (i + 1 < n)
 		NV1_SubmitTriangle (&p[0], &p[i], &p[i + 1], tex, lit);
+}
+
+/*
+================
+NV1_DrawCachedPolygon
+
+A wall polygon whose vertices have no light yet.  False if it needs clipping or
+slicing, in which case the ordinary path has to draw it.
+================
+*/
+qboolean NV1_DrawCachedPolygon (nv1vert_t *v, int n, nv1texture_t *tex,
+	qboolean lit, void **slots, int key)
+{
+	static nv1proj_t	proj[MAX_CLIPVERTS + 1];
+	float			zmin, zmax, x, y, z;
+	int			i, code, any = 0, all = 30;
+
+	if (!sc_mem || n > MAX_CLIPVERTS)
+		return false;
+
+	zmin = zmax = v[0].xyz[2];
+	for (i = 0 ; i < n ; i++)
+	{
+		x = v[i].xyz[0];
+		y = v[i].xyz[1];
+		z = v[i].xyz[2];
+		if (z < NV1_NEARCLIP)
+			return false;
+		code = 0;
+		if (z * clip_xz + x < 0)	code = 2;
+		if (z * clip_xz - x < 0)	code |= 4;
+		if (z * clip_yz + y < 0)	code |= 8;
+		if (z * clip_yz - y < 0)	code |= 16;
+		any |= code;
+		all &= code;
+		if (z < zmin) zmin = z;
+		if (z > zmax) zmax = z;
+	}
+	if (all)
+		return true;		/* off one side of the screen */
+	if (nv1_zslab.value >= 1.5f && zmax > zmin * nv1_zslab.value)
+		return false;
+	if (any && !nv1_cacheclip.value)
+		return false;
+
+	for (i = 0 ; i < n ; i++)
+		NV1_Project (&v[i], &proj[i]);
+
+/*
+ * Partly off screen: the chip can clip it, at the price of sending texels
+ * nobody sees.  Worth it only while most of the polygon's box is on screen.
+ */
+	if (any)
+	{
+		float	l, r, t, b, cl, cr, ct, cb;
+
+		l = r = proj[0].x;
+		t = b = proj[0].y;
+		for (i = 1 ; i < n ; i++)
+		{
+			if (proj[i].x < l) l = proj[i].x;
+			if (proj[i].x > r) r = proj[i].x;
+			if (proj[i].y < t) t = proj[i].y;
+			if (proj[i].y > b) b = proj[i].y;
+		}
+		cl = (l < view_x) ? (float)view_x : l;
+		cr = (r > view_x + view_w) ? (float)(view_x + view_w) : r;
+		ct = (t < view_y) ? (float)view_y : t;
+		cb = (b > view_y + view_h) ? (float)(view_y + view_h) : b;
+
+		if (r - l > 1500 || b - t > 1500 ||
+			(cr - cl) * (cb - ct) < nv1_cacheclip.value * (r - l) * (b - t))
+			return false;
+	}
+
+	sc_slots = (surfentry_t **)slots;
+	sc_key = key;
+	sc_proj = proj;
+	sc_numproj = n;
+	sc_lit = !lit;
+	NV1_SubmitFan (proj, n, tex, lit);
+	sc_slots = NULL;
+	return true;
 }
 
 /*
