@@ -32,7 +32,9 @@ if not exist %OUT% mkdir %OUT%
 
 set INC=-i=src -i=..\WinQuake -i=%SDK%\INC
 set DEF=-DDOS -DGLQUAKE -DNV1_HARDWARE -DNV1_DIAG
-set CFLAGS=-bt=dos -mf -5r -zq -zp8 -otexan -s -w1 %DEF% %INC%
+rem -ei: enums must be int sized. Quake reads structs holding enums (.mdl, .spr)
+rem straight from disk; Watcom otherwise shrinks them to one byte.
+set CFLAGS=-bt=dos -mf -5r -zq -zp8 -ei -otexan -s -w1 %DEF% %INC%
 
 echo compiling the NV1 renderer...
 for %%f in (nv1_viddos nv1_sysdos nv1_indos nv1_draw nv1_rmain nv1_rsurf

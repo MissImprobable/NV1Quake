@@ -278,8 +278,6 @@ dist(v) is given by the caller through the plane selector.  Keeps the side
 where dist >= 0.
 ================
 */
-#define MAX_CLIPVERTS	32
-
 static int NV1_ClipToPlane (nv1vert_t *in, int numin, nv1vert_t *out, int plane)
 {
 	float		dists[MAX_CLIPVERTS + 1];
@@ -436,6 +434,23 @@ int NV1_ClipPolygon (nv1vert_t *in, int numin, nv1vert_t *out)
 =============================================================================
 */
 
+/* 0: light the texels on the CPU; 1: use the chip's beta blend path */
+cvar_t	nv1_hwbeta = {"nv1_hwbeta", "0"};
+
+static byte	nv1_lightlut[32][32];
+static int	nv1_lightlut_ready;
+
+static void NV1_BuildLightLUT (void)
+{
+	int	l, v;
+
+	for (l = 0 ; l < 32 ; l++)
+		for (v = 0 ; v < 32 ; v++)
+			nv1_lightlut[l][v] = (byte)((v * l + 15) / 31);
+
+	nv1_lightlut_ready = 1;
+}
+
 /* one texel grid, reused for every primitive; 256x256 is the legal maximum */
 static unsigned short	nv1_grid[256 * 256];
 
@@ -490,48 +505,102 @@ static int NV1_SubdivPower (float extent)
 	want = extent * nv1_subdiv.value;
 
 	p = lo;
-	while (p < hi && (float)(1 << p) < want)
+	while (p < hi && (float)(1 << p) * 1.42f < want)	/* nearest */
 		p++;
 
 	return p;
 }
 
 /*
+ * Streaming: texels go from the resampler straight into the chip's FIFO, so
+ * the chip draws while the CPU is still computing.  Same writes as NVLIB's
+ * QTMQ.C / QTMQALPH.C, minus the intermediate grid.
+ */
+#if defined(NV1_HARDWARE) && defined(_WIN32)
+#define NV1_STREAM
+typedef struct
+{
+	int			init_flag;
+	U032			defaultcolor;
+	NvChannel		*channel;
+} nv1_chan_t;
+
+extern volatile nv1_chan_t	nvio;
+extern U032			dbpipe_hidden_buffer;
+extern NvNotification		BufferSwitched;
+#endif
+
+cvar_t	nv1_cull = {"nv1_cull", "1"};
+cvar_t	nv1_stream = {"nv1_stream", "1"};
+cvar_t	nv1_nosubmit = {"nv1_nosubmit", "0"};
+int	nv1_c_polls, nv1_c_stalls;
+
+/* weight of p in the projection of the 3D midpoint of edge pq: zp/(zp+zq),
+   as in NVLIB's EQTMQ.C */
+#define MIDW(p, q)	((q)->iz / ((p)->iz + (q)->iz))
+
+#ifdef NV1_STREAM
+#define EMIT(v)								\
+	{								\
+		if (sub)						\
+		{							\
+			while (!room)					\
+			{						\
+				room = (sub->control.free & 0x7f) >> 2;	\
+				nv1_c_polls++;				\
+				if (!room) nv1_c_stalls++;		\
+			}						\
+			room--;						\
+			sub->renderTextureQuadratic.Color[0] = (v);	\
+		}							\
+		else							\
+			*grid++ = (v);					\
+	}
+#else
+#define EMIT(v)	*grid++ = (v);
+#endif
+
+#define FETCH()	src[((t >> shift) & miphmask) * mipw + ((s >> shift) & mipwmask)]
+
+#define LIGHT(x)							\
+	{								\
+		l = lv >> 11;						\
+		if (l < 0) l = 0; else if (l > 31) l = 31;		\
+		lut = nv1_lightlut[l];					\
+		x = (x & 0x8000) | (lut[(x >> 10) & 31] << 10) |	\
+			(lut[(x >> 5) & 31] << 5) | lut[x & 31];	\
+	}
+
+/*
 ================
 NV1_SubmitPatch
 
-The three projected vertices, with c as the apex whose corner is doubled.
+Corners in order around the quad: p0, p2, p8, p6 of the chip's numbering.  A
+triangle passes its apex twice, as the last two.
 ================
 */
-static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *c,
-	nv1texture_t *tex, qboolean lit)
+static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
+	nv1proj_t *c, nv1texture_t *tex, qboolean lit)
 {
 	Nvu1Pt16	cp[9];
-	U016		betas[4];
-	int		hpow, wpow;
-	int		nmaj, nmin;
-	float		baselen, height;
-	float		area2;
-	float		alpha;
-	int		mip, mipw, miph, mipwmask, miphmask, mipshift;
+	int		hpow, wpow, nmaj, nmin;
+	float		base, across, e, area2, w;
+	float		za, zb, zc, zd, zs;
+	int		mip, mipw, miph, mipwmask, miphmask, shift;
 	unsigned short	*src;
-	unsigned short	*grid;
-	int		j, i;
-	float		sA, tA, sB, tB, sC, tC;
-	float		dsA, dtA, dsB, dtB;
+	U032		*grid;
+	int		i, j, foldlight, alphatex;
+	float		invmaj, invmin, f;
+#ifdef NV1_STREAM
+	NvSubchannel	*sub = NULL;
+	int		room = 0;
+#endif
 
-/* screen extents drive both the subdivision and, through it, the cost */
-	baselen = (float)fabs (b->x - a->x);
-	{
-		float	dy = (float)fabs (b->y - a->y);
+	if (!tex || !tex->mip[0])
+		return;
 
-		if (dy > baselen)
-			baselen = dy;
-	}
-
-	area2 = (float)fabs ((b->x - a->x) * (c->y - a->y) -
-			     (c->x - a->x) * (b->y - a->y));
-
+	area2 = (float)fabs ((d->x - a->x) * (c->y - b->y) -
+			     (c->x - b->x) * (d->y - a->y));
 /*
  * Truly degenerate only.  A higher threshold here drops the sliver triangles
  * that fan triangulation produces along polygon edges, and every one of those
@@ -540,78 +609,73 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *c,
 	if (area2 < 0.02f)
 		return;
 
-	if (baselen < 1.0f)
-		baselen = 1.0f;
-	height = area2 / baselen;
+/* extent along the base edges (02, 68) and across (06, 28) */
+#define EXTENT(p, q, v)						\
+	e = (float)fabs ((q)->x - (p)->x);			\
+	if (e > v) v = e;					\
+	e = (float)fabs ((q)->y - (p)->y);			\
+	if (e > v) v = e;
 
-/* HEIGHT_02_68 runs along the base edge p0->p2, WIDTH_06_28 from base to apex */
-	hpow = NV1_SubdivPower (baselen);
-	wpow = NV1_SubdivPower (height);
+	base = 1.0f;
+	EXTENT (a, b, base);
+	if (c == d)
+		across = area2 / base;
+	else
+	{
+		EXTENT (c, d, base);
+		across = 1.0f;
+		EXTENT (a, c, across);
+		EXTENT (b, d, across);
+	}
 
+	hpow = NV1_SubdivPower (base);
+	wpow = NV1_SubdivPower (across);
 	nmaj = 1 << hpow;
 	nmin = 1 << wpow;
 
-/*
- * Control points.  p0/p2 are the base, p6/p8 are both the apex.  The interior
- * points are placed by perspective interpolation: the screen position of the
- * 3D midpoint of an edge sits at weight iz1/(iz0+iz1) toward the first vertex,
- * which is exactly what NVLIB's nvldiv table computes.  We divide directly
- * instead of looking it up, because a table indexed by an integer 1..100 is
- * only there to avoid a divide on a 486 and it costs us real precision.
- */
 	cp[0].x = (short)a->x;	cp[0].y = (short)a->y;
 	cp[2].x = (short)b->x;	cp[2].y = (short)b->y;
 	cp[6].x = (short)c->x;	cp[6].y = (short)c->y;
-	cp[8].x = (short)c->x;	cp[8].y = (short)c->y;
+	cp[8].x = (short)d->x;	cp[8].y = (short)d->y;
 
-	alpha = a->iz / (a->iz + b->iz);
-	cp[1].x = (short)(b->x + alpha * (a->x - b->x));
-	cp[1].y = (short)(b->y + alpha * (a->y - b->y));
+	w = MIDW (a, b);
+	cp[1].x = (short)(b->x + w * (a->x - b->x));
+	cp[1].y = (short)(b->y + w * (a->y - b->y));
+	w = MIDW (a, c);
+	cp[3].x = (short)(c->x + w * (a->x - c->x));
+	cp[3].y = (short)(c->y + w * (a->y - c->y));
+	w = MIDW (b, d);
+	cp[5].x = (short)(d->x + w * (b->x - d->x));
+	cp[5].y = (short)(d->y + w * (b->y - d->y));
+	w = MIDW (c, d);
+	cp[7].x = (short)(d->x + w * (c->x - d->x));
+	cp[7].y = (short)(d->y + w * (c->y - d->y));
 
-	alpha = a->iz / (a->iz + c->iz);
-	cp[3].x = (short)(c->x + alpha * (a->x - c->x));
-	cp[3].y = (short)(c->y + alpha * (a->y - c->y));
-
-	alpha = b->iz / (b->iz + c->iz);
-	cp[5].x = (short)(c->x + alpha * (b->x - c->x));
-	cp[5].y = (short)(c->y + alpha * (b->y - c->y));
-
-/* edge 6-8 is the degenerate one, so its midpoint is the apex itself */
-	cp[7].x = (short)c->x;	cp[7].y = (short)c->y;
-
-/* centre: halfway along the curve from the base midpoint to the apex */
-	alpha = (a->iz + b->iz) / (a->iz + b->iz + c->iz + c->iz);
-	cp[4].x = (short)(cp[7].x + alpha * (cp[1].x - cp[7].x));
-	cp[4].y = (short)(cp[7].y + alpha * (cp[1].y - cp[7].y));
+/* centre: projection of the average of the four 3D corners */
+	za = 1.0f / a->iz;	zb = 1.0f / b->iz;
+	zc = 1.0f / c->iz;	zd = 1.0f / d->iz;
+	zs = 1.0f / (za + zb + zc + zd);
+	cp[4].x = (short)((a->x * za + b->x * zb + c->x * zc + d->x * zd) * zs);
+	cp[4].y = (short)((a->y * za + b->y * zb + c->y * zc + d->y * zd) * zs);
 
 /*
- * Mip selection.  The resampler strides through the source texture; if the
- * grid is much coarser than the texture region it covers, every step lands in
- * a different cache line.  Pick the level where roughly one source texel feeds
- * one grid cell.
+ * Mip selection: the level where roughly one source texel feeds one grid cell.
  */
-	if (!tex || !tex->mip[0])
-		return;
-
-	sA = a->s; tA = a->t;
-	sB = b->s; tB = b->t;
-	sC = c->s; tC = c->t;
-
 	mip = 0;
 	if (tex->nummips > 1)
 	{
-		float	texbase, texapex, ratio;
+		float	tb, ta, ratio;
 
-		texbase = (float)fabs (sB - sA);
-		if ((float)fabs (tB - tA) > texbase)
-			texbase = (float)fabs (tB - tA);
-		texapex = (float)fabs (sC - sA);
-		if ((float)fabs (tC - tA) > texapex)
-			texapex = (float)fabs (tC - tA);
+		tb = (float)fabs (b->s - a->s);
+		e = (float)fabs (b->t - a->t);
+		if (e > tb) tb = e;
+		ta = (float)fabs (c->s - a->s);
+		e = (float)fabs (c->t - a->t);
+		if (e > ta) ta = e;
 
-		ratio = texbase / (float)nmaj;
-		if (texapex / (float)nmin < ratio)
-			ratio = texapex / (float)nmin;
+		ratio = tb / (float)nmaj;
+		if (ta / (float)nmin < ratio)
+			ratio = ta / (float)nmin;
 
 		while (mip < tex->nummips - 1 && ratio >= 2.0f)
 		{
@@ -620,7 +684,7 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *c,
 		}
 	}
 
-	mipshift = mip;
+	shift = 16 + mip;
 	mipw = tex->width >> mip;
 	miph = tex->height >> mip;
 	if (mipw < 1) mipw = 1;
@@ -629,104 +693,139 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *c,
 	miphmask = miph - 1;
 	src = tex->mip[mip];
 
-/*
- * Resample.  Texture space is walked linearly, which is what makes NV1 what it
- * is: no perspective correction inside the patch, only at the control points.
- * u and v are masked rather than clamped, which is how a power of two texture
- * gets GL_REPEAT with no branch.
- */
-	grid = nv1_grid;
-
-	dsA = (sB - sA) / (float)nmaj;
-	dtA = (tB - tA) / (float)nmaj;
-	dsB = 0.0f;
-	dtB = 0.0f;
-
-	{
-		float	s0 = sA + dsA * 0.5f;
-		float	t0 = tA + dtA * 0.5f;
-
-	/*
-	 * NVLIB has a cut-out quad and a beta-lit quad, but not one that is
-	 * both -- NVLIB_DrawBlendQTexQuadA does not exist in the shipped
-	 * library.  Since we build the texel grid ourselves anyway, a lit
-	 * cut-out folds its lighting into the texels here and then goes out
-	 * through the plain cut-out entry point.
-	 */
-		int	foldlight = (tex->alpha && lit);
-		int	bA = a->beta >> 7, bB = b->beta >> 7, bC = c->beta >> 7;
-
-		for (j = 0 ; j < nmaj ; j++)
-		{
-			float	ds = (sC - s0) / (float)nmin;
-			float	dt = (tC - t0) / (float)nmin;
-			float	s = s0 + ds * 0.5f;
-			float	t = t0 + dt * 0.5f;
-			int	bbase = 255, bstep = 0;
-
-			if (foldlight)
-			{
-			/* beta along the base edge at this strip, then toward
-			   the apex across it */
-				int	f = ((j << 8) + 128) >> hpow;
-
-				bbase = bA + (((bB - bA) * f) >> 8);
-				bstep = bC - bbase;
-			}
-
-			for (i = 0 ; i < nmin ; i++)
-			{
-				int		iu = ((int)s >> mipshift) & mipwmask;
-				int		iv = ((int)t >> mipshift) & miphmask;
-				unsigned short	texel = src[iv * mipw + iu];
-
-				if (foldlight && (texel & 0x8000))
-				{
-					int	f = ((i << 8) + 128) >> wpow;
-					int	beta = bbase + ((bstep * f) >> 8);
-					int	r, g, bl;
-
-					if (beta > 255) beta = 255;
-					else if (beta < 0) beta = 0;
-
-					r = (((texel >> 10) & 0x1f) * beta) >> 8;
-					g = (((texel >> 5) & 0x1f) * beta) >> 8;
-					bl = ((texel & 0x1f) * beta) >> 8;
-
-					texel = (unsigned short)(0x8000 |
-						(r << 10) | (g << 5) | bl);
-				}
-
-				*grid++ = texel;
-				s += ds;
-				t += dt;
-			}
-
-			s0 += dsA;
-			t0 += dtA;
-		}
-	}
-
-	(void)dsB; (void)dtB;
-
 	nv1_c_patches++;
 	nv1_c_texels += nmaj * nmin;
 
+	alphatex = tex->alpha;
+	foldlight = (lit && (alphatex || !nv1_hwbeta.value));
+	if (foldlight && a->beta >= 31744 && b->beta >= 31744 &&
+		c->beta >= 31744 && d->beta >= 31744)
+		foldlight = 0;		/* full bright, nothing to scale */
+	if (foldlight && !nv1_lightlut_ready)
+		NV1_BuildLightLUT ();
+
+	grid = (U032 *)nv1_grid;
+
+#ifdef NV1_STREAM
+	if (nv1_stream.value && !nv1_nosubmit.value &&
+		(alphatex || !lit || !nv1_hwbeta.value))
+	{
+		sub = &nvio.channel->subchannel[0];
+
+		while (BufferSwitched.status == NV_STATUS_IN_PROGRESS)
+			;
+		while ((room = (sub->control.free & 0x7f) >> 2) < 11)
+			nv1_c_polls++;
+		nv1_c_polls++;
+
+		sub->control.object = NV_RENDER_TEXTURE_QUADRATIC +
+			((dbpipe_hidden_buffer + (alphatex ? 3 : 1)) << 16);
+		sub->renderTextureQuadratic.SubdivideIn =
+			(wpow << 4) | hpow | NV_QTM_NO_GAP_FILLING;
+		sub->renderTextureQuadratic.ControlPointOut.y0_x0 = *(U032 *)&cp[0];
+		sub->renderTextureQuadratic.ControlPointOut.y1_x1 = *(U032 *)&cp[1];
+		sub->renderTextureQuadratic.ControlPointOut.y2_x2 = *(U032 *)&cp[2];
+		sub->renderTextureQuadratic.ControlPointOut.y3_x3 = *(U032 *)&cp[3];
+		sub->renderTextureQuadratic.ControlPointOut.y4_x4 = *(U032 *)&cp[4];
+		sub->renderTextureQuadratic.ControlPointOut.y5_x5 = *(U032 *)&cp[5];
+		sub->renderTextureQuadratic.ControlPointOut.y6_x6 = *(U032 *)&cp[6];
+		sub->renderTextureQuadratic.ControlPointOut.y7_x7 = *(U032 *)&cp[7];
+		sub->renderTextureQuadratic.ControlPointOut.y8_x8 = *(U032 *)&cp[8];
+		room -= 11;
+	}
+#endif
+
+/*
+ * Resample.  16.16 with no float to int conversion inside the strip; overflow
+ * wraps, which the power of two masks absorb.  Strips are always an even
+ * number of texels, so they are packed two to a write.
+ */
+	invmaj = 1.0f / (float)nmaj;
+	invmin = 65536.0f / (float)nmin;
+	f = invmaj * 0.5f;
+
+	for (j = 0 ; j < nmaj ; j++, f += invmaj)
+	{
+		float		s0 = a->s + (b->s - a->s) * f;
+		float		t0 = a->t + (b->t - a->t) * f;
+		float		s1 = c->s + (d->s - c->s) * f;
+		float		t1 = c->t + (d->t - c->t) * f;
+		int		ds = (int)((s1 - s0) * invmin);
+		int		dt = (int)((t1 - t0) * invmin);
+		int		s = (int)(s0 * 65536.0f) + (ds >> 1);
+		int		t = (int)(t0 * 65536.0f) + (dt >> 1);
+		U032		x, y;
+
+		if (!foldlight)
+		{
+			for (i = nmin >> 1 ; i ; i--)
+			{
+				x = FETCH ();
+				s += ds;	t += dt;
+				y = FETCH ();
+				s += ds;	t += dt;
+				x |= y << 16;
+				EMIT (x);
+			}
+		}
+		else
+		{
+			int	fi = (j * 256 + 128) >> hpow;
+			int	lv = (a->beta << 1) * 128 + (b->beta - a->beta) * fi;
+			int	le = (c->beta << 1) * 128 + (d->beta - c->beta) * fi;
+			int	dlv, l;
+			byte	*lut;
+
+			lv >>= 7;	/* 0..65535 */
+			le >>= 7;
+			dlv = (le - lv) >> wpow;
+			lv += dlv >> 1;
+
+			for (i = nmin >> 1 ; i ; i--)
+			{
+				x = FETCH ();
+				if (!alphatex || (x & 0x8000))
+					LIGHT (x);
+				s += ds;	t += dt;	lv += dlv;
+				y = FETCH ();
+				if (!alphatex || (y & 0x8000))
+					LIGHT (y);
+				s += ds;	t += dt;	lv += dlv;
+				x |= y << 16;
+				EMIT (x);
+			}
+		}
+	}
+
+#ifdef NV1_STREAM
+	if (sub)
+		return;
+#endif
+	if (nv1_nosubmit.value)
+		return;
+
 /*
  * Cut-out textures go through the ARGB1555 entry points, where bit 15 of each
- * texel says whether it is drawn at all.  Sprites -- explosions, bubbles, the
- * flame models -- are all cut-outs, and drawing them opaque puts a black box
- * around every one.
+ * texel says whether it is drawn at all.
  */
-	betas[0] = (U016)a->beta;
-	betas[1] = (U016)b->beta;
-	betas[2] = (U016)c->beta;
-	betas[3] = (U016)c->beta;
-
-	if (tex->alpha)
+	if (alphatex)
 		NVLIB_DrawQTexQuadA ((U032 *)nv1_grid, wpow, hpow, cp);
-	else if (lit)
+	else if (lit && nv1_hwbeta.value)
+	{
+	/* one beta per control point: the library reads nine of them */
+		U016	betas[9];
+
+		betas[0] = (U016)a->beta;
+		betas[2] = (U016)b->beta;
+		betas[6] = (U016)c->beta;
+		betas[8] = (U016)d->beta;
+		betas[1] = (U016)((a->beta + b->beta) >> 1);
+		betas[3] = (U016)((a->beta + c->beta) >> 1);
+		betas[5] = (U016)((b->beta + d->beta) >> 1);
+		betas[7] = (U016)((c->beta + d->beta) >> 1);
+		betas[4] = (U016)((betas[1] + betas[7]) >> 1);
 		NVLIB_DrawBlendQTexQuad ((U032 *)nv1_grid, wpow, hpow, cp, betas);
+	}
 	else
 		NVLIB_DrawQTexQuad ((U032 *)nv1_grid, wpow, hpow, cp);
 }
@@ -754,11 +853,31 @@ static void NV1_SubmitTriangle (nv1proj_t *v0, nv1proj_t *v1, nv1proj_t *v2,
 	l2 = dx * dx + dy * dy;			/* edge 2-0, opposite v1 */
 
 	if (l0 >= l1 && l0 >= l2)
-		NV1_SubmitPatch (v0, v1, v2, tex, lit);
+		NV1_SubmitPatch (v0, v1, v2, v2, tex, lit);
 	else if (l1 >= l2)
-		NV1_SubmitPatch (v1, v2, v0, tex, lit);
+		NV1_SubmitPatch (v1, v2, v0, v0, tex, lit);
 	else
-		NV1_SubmitPatch (v2, v0, v1, tex, lit);
+		NV1_SubmitPatch (v2, v0, v1, v1, tex, lit);
+}
+
+/*
+================
+NV1_SubmitFan
+
+A convex polygon as quads: one patch per pair of fan triangles.  A triangle
+wastes half the texels of its patch and every patch has a fixed cost, so this
+is worth about a factor of two.
+================
+*/
+static void NV1_SubmitFan (nv1proj_t *p, int n, nv1texture_t *tex, qboolean lit)
+{
+	int	i;
+
+	for (i = 1 ; i + 2 < n ; i += 2)
+		NV1_SubmitPatch (&p[0], &p[i], &p[i + 1], &p[i + 2], tex, lit);
+
+	if (i + 1 < n)
+		NV1_SubmitTriangle (&p[0], &p[i], &p[i + 1], tex, lit);
 }
 
 /*
@@ -808,8 +927,7 @@ void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 	/* subdivision disabled */
 		for (i = 0 ; i < n ; i++)
 			NV1_Project (&clipped[i], &proj[i]);
-		for (i = 1 ; i < n - 1 ; i++)
-			NV1_SubmitTriangle (&proj[0], &proj[i], &proj[i + 1], tex, lit);
+		NV1_SubmitFan (proj, n, tex, lit);
 		return;
 	}
 
@@ -828,8 +946,7 @@ void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 	/* shallow enough to draw whole, which is the common case */
 		for (i = 0 ; i < n ; i++)
 			NV1_Project (&clipped[i], &proj[i]);
-		for (i = 1 ; i < n - 1 ; i++)
-			NV1_SubmitTriangle (&proj[0], &proj[i], &proj[i + 1], tex, lit);
+		NV1_SubmitFan (proj, n, tex, lit);
 		return;
 	}
 
@@ -847,9 +964,7 @@ void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 		{
 			for (i = 0 ; i < m ; i++)
 				NV1_Project (&slab[i], &proj[i]);
-			for (i = 1 ; i < m - 1 ; i++)
-				NV1_SubmitTriangle (&proj[0], &proj[i], &proj[i + 1],
-					tex, lit);
+			NV1_SubmitFan (proj, m, tex, lit);
 		}
 
 		if (zlo <= zmin)
@@ -1182,7 +1297,22 @@ void NV1_DrawAliasFrame (aliashdr_t *paliashdr, int posenum, nv1texture_t *tex,
 			v[1] = prev;
 			v[2] = cur;
 
-			NV1_DrawPolygon (v, 3, tex, true);
+		/*
+		 * Cull back faces, as glquake does with GL_FRONT.  Triple
+		 * product of view space corners; its sign is the winding on
+		 * screen.  Every other triangle of a strip is reversed.
+		 */
+			{
+				float	det;
+
+				det = v[0].xyz[0] * (v[1].xyz[1] * v[2].xyz[2] - v[1].xyz[2] * v[2].xyz[1])
+				    - v[0].xyz[1] * (v[1].xyz[0] * v[2].xyz[2] - v[1].xyz[2] * v[2].xyz[0])
+				    + v[0].xyz[2] * (v[1].xyz[0] * v[2].xyz[1] - v[1].xyz[1] * v[2].xyz[0]);
+				if (!isfan && (emitted & 1))
+					det = -det;
+				if (det < 0 || !nv1_cull.value)
+					NV1_DrawPolygon (v, 3, tex, true);
+			}
 
 			if (isfan)
 			{
@@ -1759,9 +1889,9 @@ void R_PolyBlend (void)
  * On a paletted display this would have been a palette shift.  In 555 it is a
  * whole-screen beta blend, which is one pass over the view rectangle.
  */
-	NVLIB_SetBetaClamp ((unsigned short)(v_blend[3] * 65535.0));
+	NV1_SetBetaClamp ((unsigned short)(v_blend[3] * 65535.0));
 	NVLIB_DrawRectangleA (color, &rect);
-	NVLIB_SetBetaClamp (65535);
+	NV1_SetBetaClamp (65535);
 }
 
 /*

@@ -208,6 +208,22 @@ extern cvar_t	nv1_zslab;
 extern cvar_t	nv1_maxtexture;
 extern cvar_t	nv1_worldsubdiv;
 extern cvar_t	nv1_skylayers;
+extern cvar_t	nv1_hwbeta;
+extern cvar_t	nv1_cull;
+extern cvar_t	nv1_stream;
+extern cvar_t	nv1_nosubmit;
+extern int	nv1_c_polls, nv1_c_stalls;
+
+/*
+ * On the chip the "beta clamp" is the smallest beta the blender will use, a
+ * brightness floor (SDK BLEND.C).  The emulator treats it as an opacity, so
+ * only there may the 2D code drive it; on hardware it stays at zero.
+ */
+#ifdef NV1_SOFT
+#define NV1_SetBetaClamp(v)	NVLIB_SetBetaClamp (v)
+#else
+#define NV1_SetBetaClamp(v)	((void)0)
+#endif
 
 extern cvar_t	gl_subdivide_size;
 

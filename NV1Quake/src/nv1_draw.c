@@ -607,6 +607,7 @@ void Draw_Init (void)
 	byte		*dest, *src;
 	int		start;
 	byte		*ncdata;
+	byte		*scaled;
 	nv1pic_t	*np;
 	char		ver[40];
 
@@ -668,12 +669,21 @@ void Draw_Init (void)
 	for (x = 0 ; x < y ; x++)
 		Draw_CharToConback (ver[x], dest + (x << 3));
 
-	conback->width = cb->width;
-	conback->height = cb->height;
+/*
+ * The real NVLIB_DrawImage does not scale: it sends texels 1:1 and the
+ * destination size only crops (SDK SRC/NVLIB/IMAGE.C).  So the background is
+ * stretched to the screen here, once.
+ */
 	ncdata = cb->data;
+	scaled = (byte *)malloc (vid.width * vid.height);
+	if (!scaled)
+		Sys_Error ("Draw_Init: out of memory");
+	NV1_ResampleIndexed (ncdata, cb->width, cb->height, scaled,
+		vid.width, vid.height);
 
 	np = (nv1pic_t *)conback->data;
-	NV1_MakePic (np, conback->width, conback->height, ncdata);
+	NV1_MakePic (np, vid.width, vid.height, scaled);
+	free (scaled);
 
 	conback->width = vid.width;
 	conback->height = vid.height;
@@ -790,9 +800,9 @@ void Draw_AlphaPic (int x, int y, qpic_t *pic, float alpha)
  * NV1 blends against the framebuffer with a beta value rather than a per-pixel
  * alpha.  Set the clamp, draw, put it back.
  */
-	NVLIB_SetBetaClamp ((unsigned short)(alpha * 65535.0));
+	NV1_SetBetaClamp ((unsigned short)(alpha * 65535.0));
 	NV1_BlitPic (x, y, np->width, np->height, np, true);
-	NVLIB_SetBetaClamp (65535);
+	NV1_SetBetaClamp (65535);
 }
 
 /*
@@ -844,28 +854,29 @@ void Draw_TransPicTranslate (int x, int y, qpic_t *pic, byte *translation)
 	if (!menuplyr_width || !menuplyr_height)
 		return;
 
-	for (v = 0 ; v < 64 ; v++)
+/* native size: the blitter cannot scale */
+	for (v = 0 ; v < menuplyr_height ; v++)
 	{
-		src = &menuplyr_pixels[((v * menuplyr_height) >> 6) * menuplyr_width];
+		src = &menuplyr_pixels[v * menuplyr_width];
 
-		for (u = 0 ; u < 64 ; u++)
+		for (u = 0 ; u < menuplyr_width ; u++)
 		{
-			p = src[(u * menuplyr_width) >> 6];
+			p = src[u];
 
 			if (p == 255)
-				trans[v * 64 + u] = 0;
+				trans[v * menuplyr_width + u] = 0;
 			else
-				trans[v * 64 + u] = (unsigned short)
+				trans[v * menuplyr_width + u] = (unsigned short)
 					(0x8000 | nv1_palette555[translation[p]]);
 		}
 	}
 
-	size.w = 64;
-	size.h = 64;
+	size.w = (unsigned short)menuplyr_width;
+	size.h = (unsigned short)menuplyr_height;
 	dest.x = (short)x;
 	dest.y = (short)y;
-	dest.w = (unsigned short)pic->width;
-	dest.h = (unsigned short)pic->height;
+	dest.w = size.w;
+	dest.h = size.h;
 
 	NVLIB_DrawImageA (trans, size, dest);
 }
@@ -896,9 +907,9 @@ void Draw_ConsoleBackground (int lines)
 		NVLIB_DrawImage (np->data, size, dest);
 	else
 	{
-		NVLIB_SetBetaClamp ((unsigned short)((float)(1.2 * lines) / y * 65535.0));
+		NV1_SetBetaClamp ((unsigned short)((float)(1.2 * lines) / y * 65535.0));
 		NVLIB_DrawImageA (np->data, size, dest);
-		NVLIB_SetBetaClamp (65535);
+		NV1_SetBetaClamp (65535);
 	}
 }
 
@@ -972,9 +983,9 @@ void Draw_FadeScreen (void)
 	rect.w = (unsigned short)vid.width;
 	rect.h = (unsigned short)vid.height;
 
-	NVLIB_SetBetaClamp ((unsigned short)(0.8 * 65535.0));
+	NV1_SetBetaClamp ((unsigned short)(0.8 * 65535.0));
 	NVLIB_DrawRectangleA (0, &rect);
-	NVLIB_SetBetaClamp (65535);
+	NV1_SetBetaClamp (65535);
 
 	Sbar_Changed ();
 }

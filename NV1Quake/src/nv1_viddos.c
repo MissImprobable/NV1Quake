@@ -403,6 +403,7 @@ void NV1_DeviceInit (void)
 	NVLIB_InitImage (RGB555);
 	DIAG_LOG (("NVLIB: InitImageA"));
 	NVLIB_InitImageA (ARGB1555);
+	NVLIB_InitRectangleA (ARGB1555);
 	DIAG_LOG (("NVLIB: InitQTexQuad"));
 	NVLIB_InitQTexQuad (RGB555);
 	DIAG_LOG (("NVLIB: InitQTexQuadA"));

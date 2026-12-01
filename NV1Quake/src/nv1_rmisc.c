@@ -136,6 +136,10 @@ void R_Init (void)
 	Cvar_RegisterVariable (&nv1_showtexels);
 	Cvar_RegisterVariable (&nv1_worldsubdiv);
 	Cvar_RegisterVariable (&nv1_skylayers);
+	Cvar_RegisterVariable (&nv1_hwbeta);
+	Cvar_RegisterVariable (&nv1_cull);
+	Cvar_RegisterVariable (&nv1_stream);
+	Cvar_RegisterVariable (&nv1_nosubmit);
 
 	R_InitParticles ();
 	R_InitParticleTexture ();
