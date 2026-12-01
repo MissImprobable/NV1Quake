@@ -155,6 +155,8 @@ cvar_t	nv1_zslab = {"nv1_zslab", "4", true};
 =============================================================================
 */
 
+cvar_t	nv1_viewrect = {"nv1_viewrect", "1"};
+
 float	nv1_xscale, nv1_yscale;
 float	nv1_xcenter, nv1_ycenter;
 float	nv1_modelview[16];
@@ -177,22 +179,48 @@ static float	clip_xz, clip_yz;
 NV1_SetupTransform
 ================
 */
+static int	view_x, view_y, view_w, view_h;
+
+/*
+ * The rectangle the 3D view really occupies.  The status bar covers the bottom
+ * of the screen, so drawing the scene at full height spent texels nobody saw,
+ * and stretched it, because fov_y is worked out for the view rectangle.
+ */
+static void NV1_ViewRect (void)
+{
+	if (!nv1_viewrect.value || vid.width <= 0 || vid.height <= 0)
+	{
+		view_x = glx;	view_y = gly;
+		view_w = glwidth;	view_h = glheight;
+		return;
+	}
+
+	view_x = glx + r_refdef.vrect.x * glwidth / (int)vid.width;
+	view_y = gly + r_refdef.vrect.y * glheight / (int)vid.height;
+	view_w = r_refdef.vrect.width * glwidth / (int)vid.width;
+	view_h = r_refdef.vrect.height * glheight / (int)vid.height;
+	if (view_w < 1) view_w = 1;
+	if (view_h < 1) view_h = 1;
+}
+
 void NV1_SetupTransform (void)
 {
 	float	fovx, fovy;
 
-	nv1_xcenter = (float)glwidth * 0.5f + (float)glx;
-	nv1_ycenter = (float)glheight * 0.5f + (float)gly;
+	NV1_ViewRect ();
+
+	nv1_xcenter = (float)view_w * 0.5f + (float)view_x;
+	nv1_ycenter = (float)view_h * 0.5f + (float)view_y;
 
 	fovx = r_refdef.fov_x;
 	fovy = r_refdef.fov_y;
 
-	nv1_xscale = (float)glwidth * 0.5f / tan (fovx * (M_PI / 360.0));
-	nv1_yscale = (float)glheight * 0.5f / tan (fovy * (M_PI / 360.0));
+	nv1_xscale = (float)view_w * 0.5f / tan (fovx * (M_PI / 360.0));
+	nv1_yscale = (float)view_h * 0.5f / tan (fovy * (M_PI / 360.0));
 
 /* a point is inside the left/right planes when |x| * xscale <= z * width/2 */
-	clip_xz = ((float)glwidth * 0.5f) / nv1_xscale;
-	clip_yz = ((float)glheight * 0.5f) / nv1_yscale;
+	clip_xz = ((float)view_w * 0.5f) / nv1_xscale;
+	clip_yz = ((float)view_h * 0.5f) / nv1_yscale;
 
 	ent_transform = false;
 
@@ -585,6 +613,7 @@ extern NvNotification		BufferSwitched;
 #endif
 
 cvar_t	nv1_cull = {"nv1_cull", "1"};
+cvar_t	nv1_aliasquads = {"nv1_aliasquads", "1"};
 cvar_t	nv1_stream = {"nv1_stream", "1"};
 cvar_t	nv1_nosubmit = {"nv1_nosubmit", "0"};
 int	nv1_c_polls, nv1_c_stalls;
@@ -1307,18 +1336,127 @@ float	*shadedots = r_avertexnormal_dots[0];
 int	lastposenum;
 
 /*
+ * One strip or fan at a time: every vertex is transformed, lit, outcoded and
+ * projected once, however many triangles use it.
+ */
+#define MAX_ALIASCMD	1024
+
+typedef struct
+{
+	nv1vert_t	v;
+	nv1proj_t	p;		/* valid only when code is 0 */
+	int		code;		/* planes it is outside of */
+} aliasvert_t;
+
+static aliasvert_t	av[MAX_ALIASCMD];
+static byte		avface[MAX_ALIASCMD];	/* per triangle, see below */
+
+#define AF_HIDDEN	0	/* back facing or off one side of the screen */
+#define AF_CLIP		1	/* visible, has to go through the clipper */
+#define AF_INSIDE	2	/* visible, inside, shallow: submit as it is */
+
+#define CROSS(a, b, c)	(((b)->x - (a)->x) * ((c)->y - (a)->y) - \
+			 ((c)->x - (a)->x) * ((b)->y - (a)->y))
+
+/*
+================
+NV1_AliasFace
+
+Cull and classify one triangle.  sign is -1 for the reversed triangles of a
+strip.  On screen, y down, a front face has a positive cross product.
+================
+*/
+static int NV1_AliasFace (aliasvert_t *a, aliasvert_t *b, aliasvert_t *c,
+	qboolean reversed)
+{
+	float	d, zmin, zmax;
+
+	if (a->code & b->code & c->code)
+		return AF_HIDDEN;
+
+	if (a->code | b->code | c->code)
+	{
+		if (!nv1_cull.value)
+			return AF_CLIP;
+
+	/* triple product of the view space corners: works behind the eye too */
+		d = a->v.xyz[0] * (b->v.xyz[1] * c->v.xyz[2] - b->v.xyz[2] * c->v.xyz[1])
+		  - a->v.xyz[1] * (b->v.xyz[0] * c->v.xyz[2] - b->v.xyz[2] * c->v.xyz[0])
+		  + a->v.xyz[2] * (b->v.xyz[0] * c->v.xyz[1] - b->v.xyz[1] * c->v.xyz[0]);
+		if (reversed)
+			d = -d;
+		return d < 0 ? AF_CLIP : AF_HIDDEN;
+	}
+
+	if (nv1_cull.value)
+	{
+		d = CROSS (&a->p, &b->p, &c->p);
+		if (reversed)
+			d = -d;
+		if (d <= 0)
+			return AF_HIDDEN;
+	}
+
+	zmin = zmax = a->p.z;
+	if (b->p.z < zmin) zmin = b->p.z;
+	if (b->p.z > zmax) zmax = b->p.z;
+	if (c->p.z < zmin) zmin = c->p.z;
+	if (c->p.z > zmax) zmax = c->p.z;
+
+	if (nv1_zslab.value >= 1.5f && zmax > zmin * nv1_zslab.value)
+		return AF_CLIP;
+
+	return AF_INSIDE;
+}
+
+/*
+================
+NV1_AliasQuad
+
+Two neighbouring triangles as one patch.  Only when the four corners make a
+convex quad on screen and are shallow enough together; otherwise the patch
+would fold over itself.
+================
+*/
+static qboolean NV1_AliasQuad (aliasvert_t *a, aliasvert_t *b, aliasvert_t *c,
+	aliasvert_t *d, nv1texture_t *tex)
+{
+	float	zmin, zmax, k0, k1, k2, k3;
+
+	k0 = CROSS (&a->p, &b->p, &c->p);
+	k1 = CROSS (&b->p, &c->p, &d->p);
+	k2 = CROSS (&c->p, &d->p, &a->p);
+	k3 = CROSS (&d->p, &a->p, &b->p);
+
+	if (!((k0 > 0 && k1 > 0 && k2 > 0 && k3 > 0) ||
+	      (k0 < 0 && k1 < 0 && k2 < 0 && k3 < 0)))
+		return false;
+
+	zmin = zmax = a->p.z;
+	if (b->p.z < zmin) zmin = b->p.z;
+	if (b->p.z > zmax) zmax = b->p.z;
+	if (c->p.z < zmin) zmin = c->p.z;
+	if (c->p.z > zmax) zmax = c->p.z;
+	if (d->p.z < zmin) zmin = d->p.z;
+	if (d->p.z > zmax) zmax = d->p.z;
+
+	if (nv1_zslab.value >= 1.5f && zmax > zmin * nv1_zslab.value)
+		return false;
+
+	NV1_SubmitPatch (&a->p, &b->p, &c->p, &d->p, tex, true);
+	return true;
+}
+
+/*
 =============
 NV1_DrawAliasFrame
 
 Walks the strip and fan commands gl_mesh.c built.
 
-Every command is emitted as INDIVIDUAL TRIANGLES, both strips and fans.  It is
-tempting to hand a fan to the polygon path in one go, since a fan is a
-polygon-shaped thing, but an alias model fan is neither convex nor planar --
-it is just a run of triangles sharing a vertex.  The clipper is a
-Sutherland-Hodgman convex clipper and quietly mangles it, which is what turned
-the view model into a smooth grey cone while models built mostly from strips
-came out fine.
+A command is never handed to the polygon path whole: an alias fan is neither
+convex nor planar, it is just a run of triangles sharing a vertex, and the
+Sutherland-Hodgman clipper mangles it.  Single triangles are clipped one by
+one; neighbours that need no clipping and form a convex quad share a patch.
 
 Lighting collapses to a per-vertex beta, which is all the chip has.
 =============
@@ -1326,15 +1464,16 @@ Lighting collapses to a per-vertex beta, which is all the chip has.
 void NV1_DrawAliasFrame (aliashdr_t *paliashdr, int posenum, nv1texture_t *tex,
 	vec3_t scale, vec3_t scale_origin)
 {
-	float		l;
 	trivertx_t	*verts;
 	int		*order;
-	int		count;
-	nv1vert_t	v[3];
-	nv1vert_t	first, prev;
-	int		emitted;
+	int		count, n, i, j, k, tris;
 	qboolean	isfan;
-	vec3_t		local;
+	float		m[3][4];
+	float		*axis;
+	float		tw, th, zx, zy;
+	vec3_t		org;
+	aliasvert_t	*a;
+	nv1vert_t	tri[3];
 
 	lastposenum = posenum;
 
@@ -1342,105 +1481,115 @@ void NV1_DrawAliasFrame (aliashdr_t *paliashdr, int posenum, nv1texture_t *tex,
 	verts += posenum * paliashdr->poseverts;
 	order = (int *)((byte *)paliashdr + paliashdr->commands);
 
+/*
+ * Alias vertices are byte packed; fold the decompression, the entity transform
+ * and the view transform into one matrix.
+ */
+	VectorSubtract (ent_origin, r_origin, org);
+	for (k = 0 ; k < 3 ; k++)
+	{
+		axis = (k == 0) ? vright : (k == 1) ? vup : vpn;
+		m[k][3] = DotProduct (org, axis);
+		for (j = 0 ; j < 3 ; j++)
+		{
+			m[k][j] = DotProduct (ent_axis[j], axis);
+			m[k][3] += scale_origin[j] * m[k][j];
+			m[k][j] *= scale[j];
+		}
+	}
+
+	tw = (float)tex->width;
+	th = (float)tex->height;
+
 	while (1)
 	{
-		nv1vert_t	cur;
-
 		count = *order++;
 		if (!count)
 			break;
 
-		if (count < 0)
-		{
+		isfan = (count < 0);
+		if (isfan)
 			count = -count;
-			isfan = true;
-		}
-		else
-			isfan = false;
 
-		emitted = 0;
-
-		while (count--)
+		n = 0;
+		for (i = 0 ; i < count ; i++, order += 2, verts++)
 		{
-			float	s = ((float *)order)[0];
-			float	t = ((float *)order)[1];
+			float	x, y, z, vx, vy, vz;
 
-			order += 2;
+			if (n >= MAX_ALIASCMD)
+				continue;
+			a = &av[n++];
 
-		/*
-		 * Alias vertices are byte packed and meaningless until scaled;
-		 * glquake pushed scale and scale_origin into the modelview
-		 * matrix and drew v[] raw.  We build our own transform, so the
-		 * decompression happens here.
-		 */
-			local[0] = scale_origin[0] + verts->v[0] * scale[0];
-			local[1] = scale_origin[1] + verts->v[1] * scale[1];
-			local[2] = scale_origin[2] + verts->v[2] * scale[2];
+			vx = verts->v[0];
+			vy = verts->v[1];
+			vz = verts->v[2];
 
-			NV1_TransformPoint (local, cur.xyz);
+			a->v.xyz[0] = x = vx * m[0][0] + vy * m[0][1] + vz * m[0][2] + m[0][3];
+			a->v.xyz[1] = y = vx * m[1][0] + vy * m[1][1] + vz * m[1][2] + m[1][3];
+			a->v.xyz[2] = z = vx * m[2][0] + vy * m[2][1] + vz * m[2][2] + m[2][3];
 
-			cur.s = s * tex->width;
-			cur.t = t * tex->height;
+			a->v.s = ((float *)order)[0] * tw;
+			a->v.t = ((float *)order)[1] * th;
 
-			l = shadedots[verts->lightnormalindex];
-			l = l * shadelight + ambientlight;
+			j = NV1_Round ((shadedots[verts->lightnormalindex] * shadelight
+				+ ambientlight) * NV1_BETAONE);
+			if (j > NV1_BETAONE)
+				j = NV1_BETAONE;
+			else if (j < 0)
+				j = 0;
+			a->v.beta = j;
 
-			cur.beta = NV1_Round (l * NV1_BETAONE);
-			if (cur.beta > NV1_BETAONE)
-				cur.beta = NV1_BETAONE;
-			else if (cur.beta < 0)
-				cur.beta = 0;
+			zx = z * clip_xz;
+			zy = z * clip_yz;
+			k = 0;
+			if (z < NV1_NEARCLIP)	k = 1;
+			if (zx + x < 0)		k |= 2;
+			if (zx - x < 0)		k |= 4;
+			if (zy + y < 0)		k |= 8;
+			if (zy - y < 0)		k |= 16;
+			a->code = k;
+			if (!k)
+				NV1_Project (&a->v, &a->p);
+		}
 
-			verts++;
+		tris = n - 2;
 
-			if (emitted == 0)
+#define TRI_A(t)	(isfan ? &av[0] : &av[t])
+#define TRI_B(t)	(&av[(t) + 1])
+#define TRI_C(t)	(&av[(t) + 2])
+
+		for (i = 0 ; i < tris ; i++)
+			avface[i] = (byte)NV1_AliasFace (TRI_A (i), TRI_B (i),
+				TRI_C (i), !isfan && (i & 1));
+
+		for (i = 0 ; i < tris ; i++)
+		{
+			if (avface[i] == AF_HIDDEN)
+				continue;
+
+			if (avface[i] == AF_CLIP)
 			{
-				first = cur;
-				emitted++;
+				tri[0] = TRI_A (i)->v;
+				tri[1] = TRI_B (i)->v;
+				tri[2] = TRI_C (i)->v;
+				NV1_DrawPolygon (tri, 3, tex, true);
 				continue;
 			}
-			if (emitted == 1)
+
+			if (i + 1 < tris && avface[i + 1] == AF_INSIDE && nv1_aliasquads.value)
 			{
-				prev = cur;
-				emitted++;
-				continue;
+			/* around the quad: a fan goes on round its hub, a strip
+			   has its last two corners swapped */
+				if (isfan ? NV1_AliasQuad (&av[0], &av[i + 1], &av[i + 2], &av[i + 3], tex)
+					  : NV1_AliasQuad (&av[i], &av[i + 1], &av[i + 3], &av[i + 2], tex))
+				{
+					i++;
+					continue;
+				}
 			}
 
-		/* we have three: emit one triangle */
-			v[0] = first;
-			v[1] = prev;
-			v[2] = cur;
-
-		/*
-		 * Cull back faces, as glquake does with GL_FRONT.  Triple
-		 * product of view space corners; its sign is the winding on
-		 * screen.  Every other triangle of a strip is reversed.
-		 */
-			{
-				float	det;
-
-				det = v[0].xyz[0] * (v[1].xyz[1] * v[2].xyz[2] - v[1].xyz[2] * v[2].xyz[1])
-				    - v[0].xyz[1] * (v[1].xyz[0] * v[2].xyz[2] - v[1].xyz[2] * v[2].xyz[0])
-				    + v[0].xyz[2] * (v[1].xyz[0] * v[2].xyz[1] - v[1].xyz[1] * v[2].xyz[0]);
-				if (!isfan && (emitted & 1))
-					det = -det;
-				if (det < 0 || !nv1_cull.value)
-					NV1_DrawPolygon (v, 3, tex, true);
-			}
-
-			if (isfan)
-			{
-			/* fan: keep the hub, advance the rim */
-				prev = cur;
-			}
-			else
-			{
-			/* strip: slide the window along */
-				first = prev;
-				prev = cur;
-			}
-
-			emitted++;
+			NV1_SubmitTriangle (&TRI_A (i)->p, &TRI_B (i)->p, &TRI_C (i)->p,
+				tex, true);
 		}
 	}
 }
@@ -1994,10 +2143,10 @@ void R_PolyBlend (void)
 
 	color = (U016)((r << 10) | (g << 5) | b);
 
-	rect.x = (short)glx;
-	rect.y = (short)gly;
-	rect.w = (unsigned short)glwidth;
-	rect.h = (unsigned short)glheight;
+	rect.x = (short)view_x;
+	rect.y = (short)view_y;
+	rect.w = (unsigned short)view_w;
+	rect.h = (unsigned short)view_h;
 
 /*
  * On a paletted display this would have been a palette shift.  In 555 it is a
@@ -2125,10 +2274,10 @@ static void R_SetupView (void)
  * The chip clips everything it draws to this rectangle, which is how a sized
  * down view stays inside its border without us testing anything per patch.
  */
-	rect.x = (short)glx;
-	rect.y = (short)gly;
-	rect.w = (unsigned short)glwidth;
-	rect.h = (unsigned short)glheight;
+	rect.x = (short)view_x;
+	rect.y = (short)view_y;
+	rect.w = (unsigned short)view_w;
+	rect.h = (unsigned short)view_h;
 	NVLIB_SetClip (rect);
 }
 
@@ -2173,10 +2322,12 @@ void R_Clear (void)
 	if (!nv1_clear.value)
 		return;
 
-	rect.x = (short)glx;
-	rect.y = (short)gly;
-	rect.w = (unsigned short)glwidth;
-	rect.h = (unsigned short)glheight;
+	NV1_ViewRect ();	/* runs before R_SetupView */
+
+	rect.x = (short)view_x;
+	rect.y = (short)view_y;
+	rect.w = (unsigned short)view_w;
+	rect.h = (unsigned short)view_h;
 
 /* nv1_clear 2 paints magenta, so anything the world failed to cover is
    obvious rather than looking like a dark room */

@@ -93,6 +93,7 @@ int			vid_default = MODE_WINDOWED;
 static int	windowed_default;
 unsigned char	vid_curpal[256*3];
 static qboolean fullsbardraw = false;
+extern qboolean	scr_drawloading;
 
 static float vid_gamma = 1.0;
 
@@ -1073,8 +1074,29 @@ void NV1_EndRendering (void)
 			}
 		}
 	}
+/*
+ * The 3D view is confined to its own rectangle, so a status bar that has been
+ * painted into both buffers stays there and id's own "only when something
+ * changed" logic works.  Repaint it while a menu or the console may have drawn
+ * over it, for a few frames afterwards, and now and then for safety.
+ */
 	if (fullsbardraw)
-		Sbar_Changed();
+	{
+		static int	settle, n;
+
+		if (nv1_fullsbar.value || !nv1_viewrect.value ||
+			key_dest != key_game || scr_con_current > 0 ||
+			cls.signon != SIGNONS || cl.intermission || scr_drawloading)
+			settle = 4;
+
+		if (settle > 0)
+		{
+			settle--;
+			Sbar_Changed ();
+		}
+		else if ((++n & 31) == 0)
+			Sbar_Changed ();
+	}
 }
 void	VID_SetPalette (unsigned char *palette)
 {

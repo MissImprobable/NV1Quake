@@ -22,6 +22,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #include "nv1quake.h"
 
+/* 1: repaint the status bar every frame, as before */
+cvar_t	nv1_fullsbar = {"nv1_fullsbar", "0"};
+
+
 
 
 /*
@@ -138,6 +142,9 @@ void R_Init (void)
 	Cvar_RegisterVariable (&nv1_skylayers);
 	Cvar_RegisterVariable (&nv1_hwbeta);
 	Cvar_RegisterVariable (&nv1_cull);
+	Cvar_RegisterVariable (&nv1_viewrect);
+	Cvar_RegisterVariable (&nv1_fullsbar);
+	Cvar_RegisterVariable (&nv1_aliasquads);
 	Cvar_RegisterVariable (&nv1_stream);
 	Cvar_RegisterVariable (&nv1_nosubmit);
 
