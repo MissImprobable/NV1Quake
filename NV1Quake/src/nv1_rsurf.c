@@ -134,8 +134,9 @@ static int NV1_SampleLightmap (msurface_t *surf, float ls, float lt)
 	smax = (surf->extents[0] >> 4) + 1;
 	tmax = (surf->extents[1] >> 4) + 1;
 
-	is = (int)(ls + 0.5f);
-	it = (int)(lt + 0.5f);
+/* the nudge sends exact halves up, as the old (int)(x + 0.5) did */
+	is = NV1_Round (ls + 0.0002f);
+	it = NV1_Round (lt + 0.0002f);
 
 	if (is < 0) is = 0; else if (is >= smax) is = smax - 1;
 	if (it < 0) it = 0; else if (it >= tmax) it = tmax - 1;
@@ -195,7 +196,7 @@ static int NV1_AddDynamicLight (msurface_t *surf, vec3_t world, int beta)
 		if (add <= 0)
 			continue;
 
-		beta += (int)(add * (NV1_BETAONE / 256.0));
+		beta += NV1_Round (add * (NV1_BETAONE / 256.0));
 		if (beta >= NV1_BETAONE)
 			return NV1_BETAONE;
 	}
@@ -226,6 +227,11 @@ static int NV1_BuildSurfaceVerts (msurface_t *fa, nv1poly_t *p,
 	float	texw, texh;
 	float	sw, sh;
 
+	qboolean	dyn;
+
+/* dlightbits are only valid if they were set for this frame */
+	dyn = (fa->dlightbits && fa->dlightframe == r_framecount);
+
 	n = p->numverts;
 	if (n > maxout)
 		n = maxout;
@@ -252,7 +258,8 @@ static int NV1_BuildSurfaceVerts (msurface_t *fa, nv1poly_t *p,
 		{
 			int	beta = NV1_SampleLightmap (fa, v[5], v[6]);
 
-			beta = NV1_AddDynamicLight (fa, v, beta);
+			if (dyn)
+				beta = NV1_AddDynamicLight (fa, v, beta);
 			out[i].beta = beta;
 		}
 		else

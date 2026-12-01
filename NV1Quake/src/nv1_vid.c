@@ -751,8 +751,8 @@ static void NV1_RunBench (void)
 		{ "stream,   subdiv 0.25",	"nv1_subdiv 0.25" },
 		{ "stream,   subdiv 0.18",	"nv1_subdiv 0.18" },
 		{ "stream,   subdiv 0.12",	"nv1_subdiv 0.12" },
-		{ "stream,   0.25 worldsubdiv 0", "nv1_subdiv 0.25;nv1_worldsubdiv 0" },
-		{ "cpu only, 0.25",		"nv1_worldsubdiv 128;nv1_nosubmit 1" },
+	/* nv1_worldsubdiv is not here: it only acts when a map is loaded */
+		{ "cpu only, 0.25",		"nv1_subdiv 0.25;nv1_nosubmit 1" },
 		{ "stream,   0.25 fullbright",	"nv1_nosubmit 0;r_fullbright 1" },
 		{ "stream,   0.25 no entities",	"r_fullbright 0;r_drawentities 0" },
 	};

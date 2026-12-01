@@ -145,6 +145,22 @@ typedef struct
 	int		beta;		/* 0 .. 32767, S1.15 light */
 } nv1vert_t;
 
+/*
+ * Float to int, rounding to nearest, without touching the FPU control word.
+ * A plain cast makes Watcom call __CHP, which switches the control word twice
+ * and costs about 60 cycles.
+ */
+#ifdef __WATCOMC__
+extern int NV1_Round (double x);
+#pragma aux NV1_Round =			\
+	"sub	esp,4"			\
+	"fistp	dword ptr [esp]"	\
+	"pop	eax"			\
+	parm [8087] value [eax] modify exact [eax];
+#else
+#define NV1_Round(x)	((int)floor ((double)(x) + 0.5))
+#endif
+
 /* beta is S1.15 */
 #define NV1_BETAONE		32767
 
@@ -176,7 +192,6 @@ void NV1_TransformPoint (vec3_t in, vec3_t viewout);
 void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 	qboolean lit);
 void NV1_DrawSolidPolygon (nv1vert_t *verts, int numverts, int color);
-int  NV1_ClipPolygon (nv1vert_t *in, int numin, nv1vert_t *out);
 
 /*
  * Entities are filed per leaf and drawn from inside the world walk, so they

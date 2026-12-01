@@ -164,6 +164,11 @@ static vec3_t	ent_axis[3];
 static vec3_t	ent_origin;
 static qboolean	ent_transform;
 
+/* subdivision limits, resolved from the cvars once per frame */
+static int	sub_lo, sub_hi;
+static float	sub_limit[10];		/* extent above which power p is too small */
+static float	proj_x, proj_y;		/* projection centre, see NV1_Project */
+
 /* view frustum in view space: x, z and y, z half-planes */
 static float	clip_xz, clip_yz;
 
@@ -190,6 +195,27 @@ void NV1_SetupTransform (void)
 	clip_yz = ((float)glheight * 0.5f) / nv1_yscale;
 
 	ent_transform = false;
+
+	{
+		int	p;
+		float	sd = nv1_subdiv.value;
+
+		if (sd < 0.001f)
+			sd = 0.001f;
+		sub_lo = (int)nv1_minsubdiv.value;
+		sub_hi = (int)nv1_maxsubdiv.value;
+		if (sub_lo < 2) sub_lo = 2;
+		if (sub_lo > 8) sub_lo = 8;
+		if (sub_hi > 8) sub_hi = 8;
+		if (sub_hi < sub_lo) sub_hi = sub_lo;
+		for (p = 0 ; p < 10 ; p++)	/* nearest power, not next up */
+			sub_limit[p] = (float)(1 << p) * 1.42f / sd;
+	}
+
+/* control points are stored with NV1_Round; the bias makes that truncate, so
+   shared edges land on the pixels they always did */
+	proj_x = nv1_xcenter - 0.4995f;
+	proj_y = nv1_ycenter - 0.4995f;
 }
 
 /*
@@ -267,7 +293,7 @@ static void NV1_LerpVert (nv1vert_t *a, nv1vert_t *b, float f, nv1vert_t *out)
 	out->xyz[2] = a->xyz[2] + f * (b->xyz[2] - a->xyz[2]);
 	out->s = a->s + f * (b->s - a->s);
 	out->t = a->t + f * (b->t - a->t);
-	out->beta = a->beta + (int)(f * (float)(b->beta - a->beta));
+	out->beta = a->beta + NV1_Round (f * (float)(b->beta - a->beta));
 }
 
 /*
@@ -390,39 +416,67 @@ static int NV1_ClipZRange (nv1vert_t *in, int numin, nv1vert_t *out,
 /*
 ================
 NV1_ClipPolygon
+
+Returns the vertex count and points *result at the polygon to use, which is the
+input itself in the common case where it lies inside all five planes.  Only the
+planes the polygon actually crosses are clipped against.
 ================
 */
-int NV1_ClipPolygon (nv1vert_t *in, int numin, nv1vert_t *out)
+static int NV1_ClipPolygon (nv1vert_t *in, int numin, nv1vert_t *out,
+	nv1vert_t **result)
 {
 	static nv1vert_t	tmp[MAX_CLIPVERTS + 1];
-	int			n, plane;
-	nv1vert_t		*src, *dst;
+	int			i, n, plane;
+	int			code, any, all;
+	nv1vert_t		*src, *dst, *swap;
 
 	if (numin > MAX_CLIPVERTS)
 		numin = MAX_CLIPVERTS;
 
-	memcpy (out, in, numin * sizeof(nv1vert_t));
-	n = numin;
+	any = 0;
+	all = 31;
 
-	src = out;
-	dst = tmp;
+	for (i = 0 ; i < numin ; i++)
+	{
+		float	x = in[i].xyz[0], y = in[i].xyz[1], z = in[i].xyz[2];
+		float	zx = z * clip_xz, zy = z * clip_yz;
+
+		code = 0;
+		if (z < NV1_NEARCLIP)	code = 1;
+		if (zx + x < 0)		code |= 2;
+		if (zx - x < 0)		code |= 4;
+		if (zy + y < 0)		code |= 8;
+		if (zy - y < 0)		code |= 16;
+
+		any |= code;
+		all &= code;
+	}
+
+	*result = in;
+	if (all)
+		return 0;
+	if (!any)
+		return numin;
+
+	src = in;
+	dst = out;
+	n = numin;
 
 	for (plane = 0 ; plane < 5 ; plane++)
 	{
+		if (!(any & (1 << plane)))
+			continue;
+
 		n = NV1_ClipToPlane (src, n, dst, plane);
 		if (n < 3)
 			return 0;
 
-		{
-			nv1vert_t	*swap = src;
-			src = dst;
-			dst = swap;
-		}
+		swap = (src == in) ? tmp : src;
+		src = dst;
+		dst = swap;
 	}
 
-	if (src != out)
-		memcpy (out, src, n * sizeof(nv1vert_t));
-
+	*result = src;
 	return n;
 }
 
@@ -457,7 +511,7 @@ static unsigned short	nv1_grid[256 * 256];
 typedef struct
 {
 	float	x, y;		/* screen */
-	float	iz;		/* 1/z, the homogeneous w */
+	float	z;
 	float	s, t;		/* texels of mip 0 */
 	int	beta;
 } nv1proj_t;
@@ -473,9 +527,9 @@ static void NV1_Project (nv1vert_t *v, nv1proj_t *p)
 
 	iz = 1.0f / v->xyz[2];
 
-	p->x = nv1_xcenter + v->xyz[0] * nv1_xscale * iz;
-	p->y = nv1_ycenter - v->xyz[1] * nv1_yscale * iz;
-	p->iz = iz;
+	p->x = proj_x + v->xyz[0] * nv1_xscale * iz;
+	p->y = proj_y - v->xyz[1] * nv1_yscale * iz;
+	p->z = v->xyz[2];
 	p->s = v->s;
 	p->t = v->t;
 	p->beta = v->beta;
@@ -492,20 +546,9 @@ what SubdivideIn can encode.
 */
 static int NV1_SubdivPower (float extent)
 {
-	int	p;
-	int	lo, hi;
-	float	want;
+	int	p = sub_lo;
 
-	lo = (int)nv1_minsubdiv.value;
-	hi = (int)nv1_maxsubdiv.value;
-	if (lo < 2) lo = 2;
-	if (hi > 8) hi = 8;
-	if (hi < lo) hi = lo;
-
-	want = extent * nv1_subdiv.value;
-
-	p = lo;
-	while (p < hi && (float)(1 << p) * 1.42f < want)	/* nearest */
+	while (p < sub_hi && extent > sub_limit[p])
 		p++;
 
 	return p;
@@ -534,10 +577,6 @@ cvar_t	nv1_cull = {"nv1_cull", "1"};
 cvar_t	nv1_stream = {"nv1_stream", "1"};
 cvar_t	nv1_nosubmit = {"nv1_nosubmit", "0"};
 int	nv1_c_polls, nv1_c_stalls;
-
-/* weight of p in the projection of the 3D midpoint of edge pq: zp/(zp+zq),
-   as in NVLIB's EQTMQ.C */
-#define MIDW(p, q)	((q)->iz / ((p)->iz + (q)->iz))
 
 #ifdef NV1_STREAM
 #define EMIT(v)								\
@@ -571,6 +610,12 @@ int	nv1_c_polls, nv1_c_stalls;
 			(lut[(x >> 5) & 31] << 5) | lut[x & 31];	\
 	}
 
+static const float nv1_invpow[9] =
+{
+	1.0f, 0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f, 0.015625f, 0.0078125f,
+	0.00390625f
+};
+
 /*
 ================
 NV1_SubmitPatch
@@ -585,12 +630,14 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 	Nvu1Pt16	cp[9];
 	int		hpow, wpow, nmaj, nmin;
 	float		base, across, e, area2, w;
-	float		za, zb, zc, zd, zs;
+	float		sab, sac, sbd, scd, p1, p2, q1, q2, inv;
 	int		mip, mipw, miph, mipwmask, miphmask, shift;
 	unsigned short	*src;
 	U032		*grid;
 	int		i, j, foldlight, alphatex;
-	float		invmaj, invmin, f;
+	int		sL, tL, sR, tR, dsL, dtL, dsR, dtR;
+	int		lL, lR, dlL, dlR;
+	float		kmaj;
 #ifdef NV1_STREAM
 	NvSubchannel	*sub = NULL;
 	int		room = 0;
@@ -633,30 +680,66 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 	nmaj = 1 << hpow;
 	nmin = 1 << wpow;
 
-	cp[0].x = (short)a->x;	cp[0].y = (short)a->y;
-	cp[2].x = (short)b->x;	cp[2].y = (short)b->y;
-	cp[6].x = (short)c->x;	cp[6].y = (short)c->y;
-	cp[8].x = (short)d->x;	cp[8].y = (short)d->y;
+#define CP(n, ex, ey)	cp[n].x = (short)NV1_Round (ex); cp[n].y = (short)NV1_Round (ey)
 
-	w = MIDW (a, b);
-	cp[1].x = (short)(b->x + w * (a->x - b->x));
-	cp[1].y = (short)(b->y + w * (a->y - b->y));
-	w = MIDW (a, c);
-	cp[3].x = (short)(c->x + w * (a->x - c->x));
-	cp[3].y = (short)(c->y + w * (a->y - c->y));
-	w = MIDW (b, d);
-	cp[5].x = (short)(d->x + w * (b->x - d->x));
-	cp[5].y = (short)(d->y + w * (b->y - d->y));
-	w = MIDW (c, d);
-	cp[7].x = (short)(d->x + w * (c->x - d->x));
-	cp[7].y = (short)(d->y + w * (c->y - d->y));
+	CP (0, a->x, a->y);
+	CP (2, b->x, b->y);
+	CP (6, c->x, c->y);
 
-/* centre: projection of the average of the four 3D corners */
-	za = 1.0f / a->iz;	zb = 1.0f / b->iz;
-	zc = 1.0f / c->iz;	zd = 1.0f / d->iz;
-	zs = 1.0f / (za + zb + zc + zd);
-	cp[4].x = (short)((a->x * za + b->x * zb + c->x * zc + d->x * zd) * zs);
-	cp[4].y = (short)((a->y * za + b->y * zb + c->y * zc + d->y * zd) * zs);
+/*
+ * Edge midpoints.  The first end weighs zp/(zp+zq) (NVLIB's EQTMQ.C).  One
+ * divide serves all of them, and the centre, through the usual product trick.
+ */
+	sab = a->z + b->z;
+	sac = a->z + c->z;
+	sbd = b->z + d->z;
+
+	if (c == d)
+	{
+		cp[8] = cp[6];
+		cp[7] = cp[6];
+		scd = sab + c->z + c->z;	/* centre denominator */
+		p1 = sab * sac;
+		p2 = sbd * scd;
+		inv = 1.0f / (p1 * p2);
+		q1 = inv * p2;
+		q2 = inv * p1;
+
+		w = (a->x * a->z + b->x * b->z + c->x * (c->z + c->z));
+		e = (a->y * a->z + b->y * b->z + c->y * (c->z + c->z));
+		CP (4, w * (q2 * sbd), e * (q2 * sbd));
+		w = a->z * (q1 * sac);
+		CP (1, b->x + w * (a->x - b->x), b->y + w * (a->y - b->y));
+		w = a->z * (q1 * sab);
+		CP (3, c->x + w * (a->x - c->x), c->y + w * (a->y - c->y));
+		w = b->z * (q2 * scd);
+		CP (5, c->x + w * (b->x - c->x), c->y + w * (b->y - c->y));
+	}
+	else
+	{
+		float	sall = sab + c->z + d->z;
+
+		CP (8, d->x, d->y);
+		scd = c->z + d->z;
+		p1 = sab * sac;
+		p2 = sbd * scd;
+		inv = 1.0f / (p1 * p2 * sall);
+		q1 = inv * p2 * sall;
+		q2 = inv * p1 * sall;
+		inv *= p1 * p2;
+
+		w = a->z * (q1 * sac);
+		CP (1, b->x + w * (a->x - b->x), b->y + w * (a->y - b->y));
+		w = a->z * (q1 * sab);
+		CP (3, c->x + w * (a->x - c->x), c->y + w * (a->y - c->y));
+		w = b->z * (q2 * scd);
+		CP (5, d->x + w * (b->x - d->x), d->y + w * (b->y - d->y));
+		w = c->z * (q2 * sbd);
+		CP (7, d->x + w * (c->x - d->x), d->y + w * (c->y - d->y));
+		w = (a->x * a->z + b->x * b->z + c->x * c->z + d->x * d->z);
+		e = (a->y * a->z + b->y * b->z + c->y * c->z + d->y * d->z);
+		CP (4, w * inv, e * inv);
+	}
 
 /*
  * Mip selection: the level where roughly one source texel feeds one grid cell.
@@ -673,9 +756,10 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		e = (float)fabs (c->t - a->t);
 		if (e > ta) ta = e;
 
-		ratio = tb / (float)nmaj;
-		if (ta / (float)nmin < ratio)
-			ratio = ta / (float)nmin;
+		ratio = tb * nv1_invpow[hpow];
+		ta *= nv1_invpow[wpow];
+		if (ta < ratio)
+			ratio = ta;
 
 		while (mip < tex->nummips - 1 && ratio >= 2.0f)
 		{
@@ -736,24 +820,35 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 #endif
 
 /*
- * Resample.  16.16 with no float to int conversion inside the strip; overflow
- * wraps, which the power of two masks absorb.  Strips are always an even
- * number of texels, so they are packed two to a write.
+ * Resample.  Both edges of the patch are walked down in 16.16 integers and each
+ * strip runs from one to the other, so no floating point is left in here.
+ * Overflow wraps, which the power of two masks absorb.  Strips are always an
+ * even number of texels, so they are packed two to a write.
  */
-	invmaj = 1.0f / (float)nmaj;
-	invmin = 65536.0f / (float)nmin;
-	f = invmaj * 0.5f;
+	kmaj = 65536.0f * nv1_invpow[hpow];
+	dsL = NV1_Round ((b->s - a->s) * kmaj);
+	dtL = NV1_Round ((b->t - a->t) * kmaj);
+	dsR = NV1_Round ((d->s - c->s) * kmaj);
+	dtR = NV1_Round ((d->t - c->t) * kmaj);
+	sL = NV1_Round (a->s * 65536.0f) + (dsL >> 1);
+	tL = NV1_Round (a->t * 65536.0f) + (dtL >> 1);
+	sR = NV1_Round (c->s * 65536.0f) + (dsR >> 1);
+	tR = NV1_Round (c->t * 65536.0f) + (dtR >> 1);
 
-	for (j = 0 ; j < nmaj ; j++, f += invmaj)
+	if (foldlight)
 	{
-		float		s0 = a->s + (b->s - a->s) * f;
-		float		t0 = a->t + (b->t - a->t) * f;
-		float		s1 = c->s + (d->s - c->s) * f;
-		float		t1 = c->t + (d->t - c->t) * f;
-		int		ds = (int)((s1 - s0) * invmin);
-		int		dt = (int)((t1 - t0) * invmin);
-		int		s = (int)(s0 * 65536.0f) + (ds >> 1);
-		int		t = (int)(t0 * 65536.0f) + (dt >> 1);
+		dlL = ((b->beta - a->beta) << 1) >> hpow;	/* 0..65535 */
+		dlR = ((d->beta - c->beta) << 1) >> hpow;
+		lL = (a->beta << 1) + (dlL >> 1);
+		lR = (c->beta << 1) + (dlR >> 1);
+	}
+
+	for (j = nmaj ; j ; j--)
+	{
+		int		ds = (sR - sL) >> wpow;
+		int		dt = (tR - tL) >> wpow;
+		int		s = sL + (ds >> 1);
+		int		t = tL + (dt >> 1);
 		U032		x, y;
 
 		if (!foldlight)
@@ -770,15 +865,9 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		}
 		else
 		{
-			int	fi = (j * 256 + 128) >> hpow;
-			int	lv = (a->beta << 1) * 128 + (b->beta - a->beta) * fi;
-			int	le = (c->beta << 1) * 128 + (d->beta - c->beta) * fi;
-			int	dlv, l;
+			int	lv = lL, dlv = (lR - lL) >> wpow, l;
 			byte	*lut;
 
-			lv >>= 7;	/* 0..65535 */
-			le >>= 7;
-			dlv = (le - lv) >> wpow;
 			lv += dlv >> 1;
 
 			for (i = nmin >> 1 ; i ; i--)
@@ -794,7 +883,13 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 				x |= y << 16;
 				EMIT (x);
 			}
+
+			lL += dlL;
+			lR += dlR;
 		}
+
+		sL += dsL;	tL += dtL;
+		sR += dsR;	tR += dtR;
 	}
 
 #ifdef NV1_STREAM
@@ -890,7 +985,8 @@ Clip, project, fan.  Convex polygons only, which is everything Quake has.
 void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 	qboolean lit)
 {
-	nv1vert_t	clipped[MAX_CLIPVERTS + 1];
+	nv1vert_t	clipbuf[MAX_CLIPVERTS + 1];
+	nv1vert_t	*clipped;
 	nv1vert_t	slab[MAX_CLIPVERTS + 1];
 	nv1proj_t	proj[MAX_CLIPVERTS + 1];
 	int		n, m, i;
@@ -900,7 +996,7 @@ void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 	if (numverts < 3 || !tex)
 		return;
 
-	n = NV1_ClipPolygon (verts, numverts, clipped);
+	n = NV1_ClipPolygon (verts, numverts, clipbuf, &clipped);
 	if (n < 3)
 		return;
 
@@ -1271,7 +1367,7 @@ void NV1_DrawAliasFrame (aliashdr_t *paliashdr, int posenum, nv1texture_t *tex,
 			l = shadedots[verts->lightnormalindex];
 			l = l * shadelight + ambientlight;
 
-			cur.beta = (int)(l * NV1_BETAONE);
+			cur.beta = NV1_Round (l * NV1_BETAONE);
 			if (cur.beta > NV1_BETAONE)
 				cur.beta = NV1_BETAONE;
 			else if (cur.beta < 0)
