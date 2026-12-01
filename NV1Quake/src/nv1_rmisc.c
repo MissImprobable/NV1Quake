@@ -142,6 +142,7 @@ void R_Init (void)
 	Cvar_RegisterVariable (&nv1_skylayers);
 	Cvar_RegisterVariable (&nv1_hwbeta);
 	Cvar_RegisterVariable (&nv1_cull);
+	Cvar_RegisterVariable (&nv1_occlude);
 	Cvar_RegisterVariable (&nv1_viewrect);
 	Cvar_RegisterVariable (&nv1_fullsbar);
 	Cvar_RegisterVariable (&nv1_aliasquads);

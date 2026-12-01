@@ -584,6 +584,179 @@ void R_RecursiveWorldNode (mnode_t *node)
 }
 
 /*
+=============================================================================
+
+  occlusion walk
+
+  Near side first.  What survives is written to a list that R_DrawWorld plays
+  back in reverse, which is the order R_RecursiveWorldNode draws in.
+
+=============================================================================
+*/
+
+static model_t	*occ_model;		/* map the arrays below belong to */
+static int	occ_numsurfs;
+static float	*occ_verts;		/* outlines of all faces, xyz */
+static int	*occ_first;		/* numsurfaces + 1 offsets, in vertices */
+static int	*occ_items;		/* surface number, or ~leaf for entities */
+static int	occ_numitems;
+static int	*occ_stamp;		/* per node: entities somewhere below */
+static int	occ_frame;
+
+static void R_OcclFree (void)
+{
+	if (occ_verts) free (occ_verts);
+	if (occ_first) free (occ_first);
+	if (occ_items) free (occ_items);
+	if (occ_stamp) free (occ_stamp);
+	occ_verts = NULL;
+	occ_first = occ_items = occ_stamp = NULL;
+	occ_model = NULL;
+}
+
+/* the face outlines in one block; called for every new map */
+static void R_OcclLoad (model_t *m)
+{
+	int		i, j, n, e;
+	msurface_t	*s;
+	float		*v;
+
+	R_OcclFree ();
+
+	n = 0;
+	for (i = 0 ; i < m->numsurfaces ; i++)
+		n += m->surfaces[i].numedges;
+
+	occ_verts = (float *)malloc ((n + 1) * 3 * sizeof(float));
+	occ_first = (int *)malloc ((m->numsurfaces + 1) * sizeof(int));
+	occ_items = (int *)malloc ((m->numsurfaces + m->numleafs + 2) * sizeof(int));
+	occ_stamp = (int *)malloc ((m->numnodes + 1) * sizeof(int));
+	if (!occ_verts || !occ_first || !occ_items || !occ_stamp)
+	{
+		R_OcclFree ();
+		return;			/* no memory: draw everything */
+	}
+
+	n = 0;
+	for (i = 0, s = m->surfaces ; i < m->numsurfaces ; i++, s++)
+	{
+		occ_first[i] = n;
+		for (j = 0 ; j < s->numedges ; j++, n++)
+		{
+			e = m->surfedges[s->firstedge + j];
+			v = (e >= 0) ? m->vertexes[m->edges[e].v[0]].position
+				     : m->vertexes[m->edges[-e].v[1]].position;
+			VectorCopy (v, (occ_verts + n * 3));
+		}
+	}
+	occ_first[i] = n;
+
+	memset (occ_stamp, 0, (m->numnodes + 1) * sizeof(int));
+	occ_frame = 0;
+	occ_numsurfs = m->numsurfaces;
+	occ_model = m;
+}
+
+static void R_OcclNode (mnode_t *node, qboolean entsonly)
+{
+	int		i, side, back;
+	mplane_t	*plane;
+	msurface_t	*surf;
+	double		dot;
+
+	if (node->contents == CONTENTS_SOLID)
+		return;
+	if (node->visframe != r_visframecount)
+		return;
+
+	if (entsonly && node->contents >= 0 &&
+		occ_stamp[node - cl.worldmodel->nodes] != occ_frame)
+		return;
+
+	if (R_CullBox (node->minmaxs, node->minmaxs + 3))
+		return;
+
+	if (node->contents < 0)
+	{
+		i = (mleaf_t *)node - cl.worldmodel->leafs;
+		if (NV1_OcclLeafEntities (i))
+			occ_items[occ_numitems++] = ~i;
+		return;
+	}
+
+/*
+ * A hidden branch is still searched for entities: one can be bigger than the
+ * leaf it is filed under and show past whatever hides the leaf.
+ */
+	if (!entsonly && !NV1_OcclBox (node->minmaxs, node->minmaxs + 3))
+	{
+		if (occ_stamp[node - cl.worldmodel->nodes] != occ_frame)
+			return;
+		entsonly = true;
+	}
+
+	plane = node->plane;
+	if (plane->type < 3)
+		dot = modelorg[plane->type] - plane->dist;
+	else
+		dot = DotProduct (modelorg, plane->normal) - plane->dist;
+	side = (dot >= 0) ? 0 : 1;
+
+	R_OcclNode (node->children[side], entsonly);
+
+	if (!entsonly)
+	{
+		for (i = node->firstsurface + node->numsurfaces - 1 ; i >= node->firstsurface ; i--)
+		{
+			surf = cl.worldmodel->surfaces + i;
+			if (surf->visframe != r_framecount)
+				continue;
+
+			back = ((dot < 0) ^ !!(surf->flags & SURF_PLANEBACK));
+			if (back)
+			{
+			/* drawn anyway when under water, but hides nothing */
+				if (surf->flags & SURF_UNDERWATER)
+					occ_items[occ_numitems++] = i;
+				continue;
+			}
+
+			if (NV1_OcclFace (occ_verts + occ_first[i] * 3, occ_first[i + 1] - occ_first[i]))
+				occ_items[occ_numitems++] = i;
+		}
+	}
+
+	R_OcclNode (node->children[side ^ 1], entsonly);
+}
+
+/* returns false if the view has to be drawn the plain way */
+static qboolean R_OcclWalk (void)
+{
+	if (!r_drawworld.value || !NV1_OcclBegin ())
+		return false;
+
+	if (occ_model != cl.worldmodel || occ_numsurfs != cl.worldmodel->numsurfaces)
+		R_OcclLoad (cl.worldmodel);
+	if (!occ_model)
+		return false;
+
+	occ_frame++;
+	occ_numitems = 0;
+	if (r_drawentities.value)
+		NV1_MarkEntityNodes (occ_stamp, occ_frame);
+
+	R_OcclNode (cl.worldmodel->nodes, false);
+	NV1_OcclEarlyEntities ();
+	return true;
+}
+
+/* a model slot is reused for the next map, so the pointer alone proves nothing */
+void R_OcclNewMap (void)
+{
+	R_OcclFree ();
+}
+
+/*
 =============
 R_DrawWorld
 =============
@@ -591,6 +764,8 @@ R_DrawWorld
 void R_DrawWorld (void)
 {
 	entity_t	ent;
+	qboolean	walked;
+	int		i;
 
 	memset (&ent, 0, sizeof(ent));
 	ent.model = cl.worldmodel;
@@ -601,14 +776,31 @@ void R_DrawWorld (void)
 
 	NV1_PopEntityTransform ();
 
+/* the marking pass must run even with the world hidden: entity fragments are
+   stored from it, so skipping it would hide every entity too.  It also has to
+   run BEFORE entities are linked: it is what adds torches and other static
+   entities to the list, and unlinked they end up on top of the whole world */
+	R_MarkSurfaces (cl.worldmodel->nodes);
+
 	NV1_LinkEntitiesToLeaves ();
+
+	walked = R_OcclWalk ();
 
 /* anything with no place in the traversal goes down before the world does */
 	NV1_DrawEarlyEntities ();
 
-/* the marking pass must run even with the world hidden: entity fragments are
-   stored from it, so skipping it would hide every entity too */
-	R_MarkSurfaces (cl.worldmodel->nodes);
+	if (walked)
+	{
+		while (occ_numitems > 0)
+		{
+			i = occ_items[--occ_numitems];
+			if (i < 0)
+				NV1_DrawLeafEntities (~i);
+			else
+				R_RenderBrushPoly (cl.worldmodel->surfaces + i);
+		}
+		return;
+	}
 
 	if (!r_drawworld.value)
 		return;
@@ -897,6 +1089,7 @@ void GL_BuildLightmaps (void)
 	model_t	*m;
 
 	r_framecount = 1;		/* no dlightcache */
+	R_OcclNewMap ();
 
 	for (j = 1 ; j < MAX_MODELS ; j++)
 	{

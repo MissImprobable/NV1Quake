@@ -1778,6 +1778,316 @@ void R_DrawAliasModel (entity_t *e)
 =============================================================================
 */
 
+/*
+=============================================================================
+
+  occlusion
+
+  Walking the BSP near side first, every opaque world face sets the samples it
+  covers in a one bit per 2x2 pixels mask of the view.  Whatever adds no new
+  sample, be it a face, an entity or a whole branch of the tree, is going to be
+  painted over by things that are nearer, so it need not be drawn at all.  The
+  survivors are then drawn far side first, exactly as before.
+
+=============================================================================
+*/
+
+cvar_t	nv1_occlude = {"nv1_occlude", "1"};
+
+#define OCC_WORDS	16		/* 512 samples: views up to 1024 wide */
+#define OCC_ROWS	384
+#define OCC_EDGE	9830		/* .15 sample in 16.16: closes cracks */
+
+static unsigned long	occ[OCC_ROWS][OCC_WORDS];
+static int		occ_w, occ_h;
+static int		occ_l[OCC_ROWS], occ_r[OCC_ROWS];
+int			nv1_c_occfaces, nv1_c_occboxes;
+
+/*
+================
+NV1_OcclBegin
+
+Returns false when this view cannot be handled; the caller then draws it all.
+================
+*/
+qboolean NV1_OcclBegin (void)
+{
+	if (!nv1_occlude.value)
+		return false;
+
+	occ_w = (view_w + 1) >> 1;
+	occ_h = (view_h + 1) >> 1;
+	if (occ_w > OCC_WORDS * 32 || occ_h > OCC_ROWS)
+		return false;
+
+	memset (occ, 0, occ_h * sizeof(occ[0]));
+	nv1_c_occfaces = nv1_c_occboxes = 0;
+	return true;
+}
+
+/*
+================
+NV1_OcclFace
+
+Adds an opaque convex polygon to the mask.  True if any of it shows.
+================
+*/
+qboolean NV1_OcclFace (float *verts, int n)
+{
+	nv1vert_t	in[MAX_CLIPVERTS + 1], buf[MAX_CLIPVERTS + 1], *v;
+	float		gx[MAX_CLIPVERTS + 1], gy[MAX_CLIPVERTS + 1];
+	float		iz, y0, y1, k;
+	int		i, j, j0, j1, x, step, top, bottom, a, b, w;
+	unsigned long	m, fresh;
+	qboolean	hit;
+
+	if (n > MAX_SURFVERTS)
+		return true;
+
+	for (i = 0 ; i < n ; i++)
+	{
+		NV1_TransformPoint (verts + i * 3, in[i].xyz);
+		in[i].s = in[i].t = 0;
+		in[i].beta = 0;
+	}
+
+	n = NV1_ClipPolygon (in, n, buf, &v);
+	if (n < 3)
+		return false;		/* not on screen */
+
+	for (i = 0 ; i < n ; i++)
+	{
+		iz = 0.5f / v[i].xyz[2];
+		gx[i] = (float)view_w * 0.25f + v[i].xyz[0] * nv1_xscale * iz;
+		gy[i] = (float)view_h * 0.25f - v[i].xyz[1] * nv1_yscale * iz;
+	}
+
+	top = occ_h;
+	bottom = -1;
+
+/* row j is sampled at y = j + .5; an edge owns the rows with y0 <= y < y1 */
+	for (i = 0 ; i < n ; i++)
+	{
+		int	p = i, q = (i + 1 < n) ? i + 1 : 0;
+
+		if (gy[p] > gy[q])
+		{
+			j = p; p = q; q = j;
+		}
+		y0 = gy[p];
+		y1 = gy[q];
+
+		j0 = NV1_Round (y0);		/* first row with j + .5 >= y0 */
+		if ((float)j0 + 0.5f < y0) j0++;
+		j1 = NV1_Round (y1);
+		if ((float)j1 + 0.5f < y1) j1++;
+		if (j0 < 0) j0 = 0;
+		if (j1 > occ_h) j1 = occ_h;
+		if (j0 >= j1)
+			continue;
+
+		k = (gx[q] - gx[p]) / (y1 - y0);
+		x = NV1_Round ((gx[p] + ((float)j0 + 0.5f - y0) * k) * 65536.0f);
+		step = NV1_Round (k * 65536.0f);
+
+		for (j = j0 ; j < j1 ; j++, x += step)
+		{
+			if (j < top || j > bottom)
+			{
+				/* rows arrive in runs, so the range stays solid */
+				while (top > j)
+				{
+					if (bottom < 0) { top = j; bottom = j; }
+					else top--;
+					occ_l[top] = 0x7fffffff;
+					occ_r[top] = -0x7fffffff;
+				}
+				while (bottom < j)
+				{
+					bottom++;
+					occ_l[bottom] = 0x7fffffff;
+					occ_r[bottom] = -0x7fffffff;
+				}
+			}
+			if (x < occ_l[j]) occ_l[j] = x;
+			if (x > occ_r[j]) occ_r[j] = x;
+		}
+	}
+
+	if (bottom < 0)
+		return true;		/* too thin for a sample: just draw it */
+
+	hit = false;
+	fresh = 0;
+
+	for (j = top ; j <= bottom ; j++)
+	{
+	/* samples at i + .5 */
+		if (occ_l[j] > occ_r[j])
+			continue;
+		a = (occ_l[j] - OCC_EDGE + 32767) >> 16;
+		b = (occ_r[j] + OCC_EDGE - 32768) >> 16;
+		if (a < 0) a = 0;
+		if (b >= occ_w) b = occ_w - 1;
+		if (a > b)
+			continue;
+		hit = true;
+
+		w = a >> 5;
+		m = 0xffffffffUL << (a & 31);
+		for ( ; w < (b >> 5) ; w++)
+		{
+			fresh |= m & ~occ[j][w];
+			occ[j][w] |= m;
+			m = 0xffffffffUL;
+		}
+		m &= 0xffffffffUL >> (31 - (b & 31));
+		fresh |= m & ~occ[j][w];
+		occ[j][w] |= m;
+	}
+
+	if (fresh || !hit)
+		return true;
+
+	nv1_c_occfaces++;
+	return false;
+}
+
+/*
+================
+NV1_OcclBox
+
+True unless everything the box could touch on screen is covered.
+================
+*/
+qboolean NV1_OcclBox (vec3_t mins, vec3_t maxs)
+{
+	vec3_t		c, e;
+	float		x, y, z, ex, ey, ez, zn, zf, l, r, t, b;
+	int		i0, i1, j0, j1, j, w;
+	unsigned long	m;
+
+	for (j = 0 ; j < 3 ; j++)
+	{
+		c[j] = (mins[j] + maxs[j]) * 0.5f - r_origin[j];
+		e[j] = (maxs[j] - mins[j]) * 0.5f;
+	}
+
+	z = DotProduct (c, vpn);
+	ez = e[0] * (float)fabs (vpn[0]) + e[1] * (float)fabs (vpn[1]) + e[2] * (float)fabs (vpn[2]);
+	zn = z - ez;
+	if (zn < NV1_NEARCLIP)
+		return true;
+	zf = z + ez;
+
+	x = DotProduct (c, vright);
+	ex = e[0] * (float)fabs (vright[0]) + e[1] * (float)fabs (vright[1]) + e[2] * (float)fabs (vright[2]);
+	y = DotProduct (c, vup);
+	ey = e[0] * (float)fabs (vup[0]) + e[1] * (float)fabs (vup[1]) + e[2] * (float)fabs (vup[2]);
+
+	zn = 0.5f / zn;
+	zf = 0.5f / zf;
+	l = x - ex;	l *= (l < 0) ? zn : zf;
+	r = x + ex;	r *= (r > 0) ? zn : zf;
+	t = y + ey;	t *= (t > 0) ? zn : zf;
+	b = y - ey;	b *= (b < 0) ? zn : zf;
+
+	l = (float)view_w * 0.25f + l * nv1_xscale - 1.0f;	/* a sample of slack */
+	r = (float)view_w * 0.25f + r * nv1_xscale + 1.0f;
+	t = (float)view_h * 0.25f - t * nv1_yscale - 1.0f;
+	b = (float)view_h * 0.25f - b * nv1_yscale + 1.0f;
+
+	if (r < 0 || b < 0 || l >= (float)occ_w || t >= (float)occ_h)
+		return true;		/* off screen is not our business */
+
+	i0 = (l <= 0) ? 0 : NV1_Round (l - 0.5f);
+	j0 = (t <= 0) ? 0 : NV1_Round (t - 0.5f);
+	i1 = (r >= (float)(occ_w - 1)) ? occ_w - 1 : NV1_Round (r);
+	j1 = (b >= (float)(occ_h - 1)) ? occ_h - 1 : NV1_Round (b);
+	if (i0 < 0) i0 = 0;
+	if (j0 < 0) j0 = 0;
+
+	for (j = j0 ; j <= j1 ; j++)
+	{
+		w = i0 >> 5;
+		m = 0xffffffffUL << (i0 & 31);
+		for ( ; w < (i1 >> 5) ; w++)
+		{
+			if (m & ~occ[j][w])
+				return true;
+			m = 0xffffffffUL;
+		}
+		m &= 0xffffffffUL >> (31 - (i1 & 31));
+		if (m & ~occ[j][w])
+			return true;
+	}
+
+	nv1_c_occboxes++;
+	return false;
+}
+
+/*
+================
+NV1_OcclEntity
+
+The entity's own box, good for any rotation and any frame.  The stock alias
+model bounds are a fixed 32 unit cube, so those come from the vertex range.
+================
+*/
+static qboolean NV1_OcclEntity (entity_t *e)
+{
+	model_t		*m = e->model;
+	vec3_t		mins, maxs;
+	float		r, a, b;
+	int		i;
+
+	if (m->type == mod_brush && !e->angles[0] && !e->angles[1] && !e->angles[2])
+	{
+		VectorAdd (e->origin, m->mins, mins);
+		VectorAdd (e->origin, m->maxs, maxs);
+		return NV1_OcclBox (mins, maxs);
+	}
+
+	if (m->type == mod_alias)
+	{
+		aliashdr_t	*h = (aliashdr_t *)Mod_Extradata (m);
+
+		r = 0;
+		for (i = 0 ; i < 3 ; i++)
+		{
+			a = (float)fabs (h->scale_origin[i]);
+			b = (float)fabs (h->scale_origin[i] + 255.0f * h->scale[i]);
+			if (b > a) a = b;
+			r += a * a;
+		}
+		r = (float)sqrt (r) * 2.0f;	/* eyes.mdl is drawn double size */
+		if (strcmp (m->name, "progs/eyes.mdl"))
+			r *= 0.5f;
+	}
+	else if (m->type == mod_brush)
+		r = m->radius;
+	else
+	{
+		r = 0;
+		for (i = 0 ; i < 3 ; i++)
+		{
+			a = (float)fabs (m->mins[i]);
+			b = (float)fabs (m->maxs[i]);
+			if (b > a) a = b;
+			r += a * a;
+		}
+		r = (float)sqrt (r) + 8.0f;
+	}
+
+	for (i = 0 ; i < 3 ; i++)
+	{
+		mins[i] = e->origin[i] - r;
+		maxs[i] = e->origin[i] + r;
+	}
+
+	return NV1_OcclBox (mins, maxs);
+}
+
 static int	*leafents;		/* per leaf, first entity index or -1 */
 static int	leafents_count;		/* leaves the array is sized for */
 static int	entnextinleaf[MAX_VISEDICTS];
@@ -1916,6 +2226,74 @@ void NV1_LinkEntitiesToLeaves (void)
 
 			entnextinleaf[i] = leafents[n];
 			leafents[n] = i;
+		}
+	}
+}
+
+/*
+================
+NV1_OcclLeafEntities
+
+Near to far pass: drop the entities of one leaf that cannot be seen past what
+is in front of it.  True if any is left to draw.
+================
+*/
+qboolean NV1_OcclLeafEntities (int leafnum)
+{
+	int		i;
+	qboolean	any = false;
+
+	if (!leafents || leafnum < 0 || leafnum >= leafents_count)
+		return false;
+
+	for (i = leafents[leafnum] ; i >= 0 ; i = entnextinleaf[i])
+	{
+		if (entdrawn[i])
+			continue;
+		if (NV1_OcclEntity (cl_visedicts[i]))
+			any = true;
+		else
+			entdrawn[i] = true;	/* as good as drawn */
+	}
+
+	return any;
+}
+
+/*
+================
+NV1_OcclEarlyEntities
+
+These go down before the world, so the finished mask decides.
+================
+*/
+void NV1_OcclEarlyEntities (void)
+{
+	int	i, n;
+
+	for (i = 0 ; i < numentearly ; i++)
+	{
+		n = entearly[i];
+		if (cl_visedicts[n]->model && !NV1_OcclEntity (cl_visedicts[n]))
+			entdrawn[n] = true;
+	}
+}
+
+/* stamp every node above a leaf that holds an entity */
+void NV1_MarkEntityNodes (int *stamp, int frame)
+{
+	int	i, n;
+	mnode_t	*node;
+
+	for (i = 0 ; i < leafents_count && i <= cl.worldmodel->numleafs ; i++)
+	{
+		if (leafents[i] < 0)
+			continue;
+		for (node = cl.worldmodel->leafs[i].parent ; node ; node = node->parent)
+		{
+			n = node - cl.worldmodel->nodes;
+			if (stamp[n] == frame)
+				break;
+			stamp[n] = frame;
 		}
 	}
 }
