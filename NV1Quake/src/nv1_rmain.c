@@ -491,18 +491,29 @@ static int NV1_ClipPolygon (nv1vert_t *in, int numin, nv1vert_t *out,
 /* 0: light the texels on the CPU; 1: use the chip's beta blend path */
 cvar_t	nv1_hwbeta = {"nv1_hwbeta", "0"};
 
-static byte	nv1_lightlut[32][32];
-static int	nv1_lightlut_ready;
+/*
+ * Light level x palette index -> texel, for opaque and for cut-out textures.
+ * The cut-out one has the alpha bit set everywhere except index 255.
+ */
+static unsigned short	nv1_littable[2][32 * 256];
 
-static void NV1_BuildLightLUT (void)
+static void NV1_BuildLitTable (void)
 {
-	int	l, v;
+	int	l, i, c;
 
 	for (l = 0 ; l < 32 ; l++)
-		for (v = 0 ; v < 32 ; v++)
-			nv1_lightlut[l][v] = (byte)((v * l + 15) / 31);
+		for (i = 0 ; i < 256 ; i++)
+		{
+			c = nv1_palette555[i];
+			c = (((((c >> 10) & 31) * l + 15) / 31) << 10) |
+			    (((((c >> 5) & 31) * l + 15) / 31) << 5) |
+			    (((c & 31) * l + 15) / 31);
+			nv1_littable[0][l * 256 + i] = (unsigned short)c;
+			nv1_littable[1][l * 256 + i] = (unsigned short)
+				(i == 255 ? 0 : (c | 0x8000));
+		}
 
-	nv1_lightlut_ready = 1;
+	nv1_palettedirty = 0;
 }
 
 /* one texel grid, reused for every primitive; 256x256 is the legal maximum */
@@ -578,37 +589,12 @@ cvar_t	nv1_stream = {"nv1_stream", "1"};
 cvar_t	nv1_nosubmit = {"nv1_nosubmit", "0"};
 int	nv1_c_polls, nv1_c_stalls;
 
-#ifdef NV1_STREAM
-#define EMIT(v)								\
-	{								\
-		if (sub)						\
-		{							\
-			while (!room)					\
-			{						\
-				room = (sub->control.free & 0x7f) >> 2;	\
-				nv1_c_polls++;				\
-				if (!room) nv1_c_stalls++;		\
-			}						\
-			room--;						\
-			sub->renderTextureQuadratic.Color[0] = (v);	\
-		}							\
-		else							\
-			*grid++ = (v);					\
-	}
-#else
-#define EMIT(v)	*grid++ = (v);
-#endif
-
-#define FETCH()	src[((t >> shift) & miphmask) * mipw + ((s >> shift) & mipwmask)]
-
-#define LIGHT(x)							\
-	{								\
-		l = lv >> 11;						\
-		if (l < 0) l = 0; else if (l > 31) l = 31;		\
-		lut = nv1_lightlut[l];					\
-		x = (x & 0x8000) | (lut[(x >> 10) & 31] << 10) |	\
-			(lut[(x >> 5) & 31] << 5) | lut[x & 31];	\
-	}
+/*
+ * One source texel index.  s and t carry the texel number in their high words;
+ * t is pre-shifted by the width of a row, so both shifts are constants.
+ */
+#define INDEX()	src[((t >> 16) & tmask) | ((s >> 16) & smask)]
+#define STEP()	s += ds; t += dt
 
 static const float nv1_invpow[9] =
 {
@@ -631,16 +617,17 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 	int		hpow, wpow, nmaj, nmin;
 	float		base, across, e, area2, w;
 	float		sab, sac, sbd, scd, p1, p2, q1, q2, inv;
-	int		mip, mipw, miph, mipwmask, miphmask, shift;
-	unsigned short	*src;
-	U032		*grid;
+	int		mip, smask, tmask, rowshift, room;
+	byte		*src;
+	unsigned short	*table;
+	volatile U032	*dst;
+	int		dststep;
 	int		i, j, foldlight, alphatex;
 	int		sL, tL, sR, tR, dsL, dtL, dsR, dtR;
 	int		lL, lR, dlL, dlR;
-	float		kmaj;
+	float		k1;
 #ifdef NV1_STREAM
 	NvSubchannel	*sub = NULL;
-	int		room = 0;
 #endif
 
 	if (!tex || !tex->mip[0])
@@ -768,13 +755,14 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		}
 	}
 
-	shift = 16 + mip;
-	mipw = tex->width >> mip;
-	miph = tex->height >> mip;
-	if (mipw < 1) mipw = 1;
-	if (miph < 1) miph = 1;
-	mipwmask = mipw - 1;
-	miphmask = miph - 1;
+	rowshift = tex->wpow - mip;
+	if (rowshift < 0)
+		rowshift = 0;
+	smask = (1 << rowshift) - 1;
+	tmask = tex->height >> mip;
+	if (tmask < 1)
+		tmask = 1;
+	tmask = (tmask - 1) << rowshift;
 	src = tex->mip[mip];
 
 	nv1_c_patches++;
@@ -785,10 +773,13 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 	if (foldlight && a->beta >= 31744 && b->beta >= 31744 &&
 		c->beta >= 31744 && d->beta >= 31744)
 		foldlight = 0;		/* full bright, nothing to scale */
-	if (foldlight && !nv1_lightlut_ready)
-		NV1_BuildLightLUT ();
+	if (nv1_palettedirty)
+		NV1_BuildLitTable ();
+	table = nv1_littable[alphatex ? 1 : 0];
 
-	grid = (U032 *)nv1_grid;
+	dst = (U032 *)nv1_grid;
+	dststep = 1;
+	room = 0x7fffffff;
 
 #ifdef NV1_STREAM
 	if (nv1_stream.value && !nv1_nosubmit.value &&
@@ -816,6 +807,8 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		sub->renderTextureQuadratic.ControlPointOut.y7_x7 = *(U032 *)&cp[7];
 		sub->renderTextureQuadratic.ControlPointOut.y8_x8 = *(U032 *)&cp[8];
 		room -= 11;
+		dst = &sub->renderTextureQuadratic.Color[0];
+		dststep = 0;
 	}
 #endif
 
@@ -825,22 +818,36 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
  * Overflow wraps, which the power of two masks absorb.  Strips are always an
  * even number of texels, so they are packed two to a write.
  */
-	kmaj = 65536.0f * nv1_invpow[hpow];
-	dsL = NV1_Round ((b->s - a->s) * kmaj);
-	dtL = NV1_Round ((b->t - a->t) * kmaj);
-	dsR = NV1_Round ((d->s - c->s) * kmaj);
-	dtR = NV1_Round ((d->t - c->t) * kmaj);
-	sL = NV1_Round (a->s * 65536.0f) + (dsL >> 1);
-	tL = NV1_Round (a->t * 65536.0f) + (dtL >> 1);
-	sR = NV1_Round (c->s * 65536.0f) + (dsR >> 1);
-	tR = NV1_Round (c->t * 65536.0f) + (dtR >> 1);
+	k1 = 65536.0f * nv1_invpow[mip];	/* texels of the chosen mip */
+	sL = NV1_Round (a->s * k1);
+	tL = NV1_Round (a->t * k1);
+	sR = NV1_Round (c->s * k1);
+	tR = NV1_Round (c->t * k1);
+	k1 *= nv1_invpow[hpow];
+	dsL = NV1_Round ((b->s - a->s) * k1);
+	dtL = NV1_Round ((b->t - a->t) * k1);
+	dsR = NV1_Round ((d->s - c->s) * k1);
+	dtR = NV1_Round ((d->t - c->t) * k1);
+	sL += dsL >> 1;
+	tL += dtL >> 1;
+	sR += dsR >> 1;
+	tR += dtR >> 1;
 
+/*
+ * Light runs 0..65535, 2048 to a level.  It is squeezed in from both ends so
+ * that the truncated steps cannot walk it out of range, which would wrap.
+ */
+#define LEVEL(v)	((((v) << 1) - ((v) >> 5)) + 600)
+	lL = lR = 65535;
+	dlL = dlR = 0;
 	if (foldlight)
 	{
-		dlL = ((b->beta - a->beta) << 1) >> hpow;	/* 0..65535 */
-		dlR = ((d->beta - c->beta) << 1) >> hpow;
-		lL = (a->beta << 1) + (dlL >> 1);
-		lR = (c->beta << 1) + (dlR >> 1);
+		int	e0 = LEVEL (a->beta), e1 = LEVEL (c->beta);
+
+		dlL = (LEVEL (b->beta) - e0) >> hpow;
+		dlR = (LEVEL (d->beta) - e1) >> hpow;
+		lL = e0 + (dlL >> 1);
+		lR = e1 + (dlR >> 1);
 	}
 
 	for (j = nmaj ; j ; j--)
@@ -848,48 +855,63 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		int		ds = (sR - sL) >> wpow;
 		int		dt = (tR - tL) >> wpow;
 		int		s = sL + (ds >> 1);
-		int		t = tL + (dt >> 1);
-		U032		x, y;
+		int		t = (tL + (dt >> 1)) << rowshift;
+		int		left = nmin >> 1;
+		unsigned	x, y;
 
-		if (!foldlight)
+		dt <<= rowshift;
+
+		do
 		{
-			for (i = nmin >> 1 ; i ; i--)
+#ifdef NV1_STREAM
+			while (!room)
 			{
-				x = FETCH ();
-				s += ds;	t += dt;
-				y = FETCH ();
-				s += ds;	t += dt;
-				x |= y << 16;
-				EMIT (x);
+				room = (sub->control.free & 0x7f) >> 2;
+				nv1_c_polls++;
+				if (!room) nv1_c_stalls++;
 			}
-		}
-		else
-		{
-			int	lv = lL, dlv = (lR - lL) >> wpow, l;
-			byte	*lut;
+#endif
+			i = (room < left) ? room : left;
+			room -= i;
+			left -= i;
 
-			lv += dlv >> 1;
-
-			for (i = nmin >> 1 ; i ; i--)
+			if (((lL ^ lR) >> 11) == 0)
 			{
-				x = FETCH ();
-				if (!alphatex || (x & 0x8000))
-					LIGHT (x);
-				s += ds;	t += dt;	lv += dlv;
-				y = FETCH ();
-				if (!alphatex || (y & 0x8000))
-					LIGHT (y);
-				s += ds;	t += dt;	lv += dlv;
-				x |= y << 16;
-				EMIT (x);
+			/* one light level across the strip */
+				unsigned short	*row = table + ((lL >> 3) & 0x1f00);
+
+				do
+				{
+					x = row[INDEX ()];
+					STEP ();
+					y = row[INDEX ()];
+					STEP ();
+					*dst = x | (y << 16);
+					dst += dststep;
+				} while (--i);
 			}
+			else
+			{
+				int	dlv = (lR - lL) >> wpow;
+				int	lv = lL + (dlv >> 1) +
+					((nmin >> 1) - left - i) * 2 * dlv;
 
-			lL += dlL;
-			lR += dlR;
-		}
+				do
+				{
+					x = table[((lv >> 3) & 0x1f00) | INDEX ()];
+					STEP ();
+					lv += dlv;
+					y = table[((lv >> 3) & 0x1f00) | INDEX ()];
+					STEP ();
+					lv += dlv;
+					*dst = x | (y << 16);
+					dst += dststep;
+				} while (--i);
+			}
+		} while (left);
 
-		sL += dsL;	tL += dtL;
-		sR += dsR;	tR += dtR;
+		sL += dsL;	tL += dtL;	lL += dlL;
+		sR += dsR;	tR += dtR;	lR += dlR;
 	}
 
 #ifdef NV1_STREAM
@@ -1080,10 +1102,8 @@ one the hardware will take and sixteen texels is nothing.
 void NV1_DrawSolidPolygon (nv1vert_t *verts, int numverts, int color)
 {
 	static nv1texture_t	solid;
-	static unsigned short	solidtexels[16];
+	static byte		solidtexels[16];
 	static qboolean		init;
-	unsigned short		c;
-	int			i;
 
 	if (!init)
 	{
@@ -1095,9 +1115,7 @@ void NV1_DrawSolidPolygon (nv1vert_t *verts, int numverts, int color)
 		init = true;
 	}
 
-	c = nv1_palette555[color & 255];
-	for (i = 0 ; i < 16 ; i++)
-		solidtexels[i] = c;
+	memset (solidtexels, color & 255, sizeof(solidtexels));
 
 	NV1_DrawPolygon (verts, numverts, &solid, false);
 }

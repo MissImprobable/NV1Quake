@@ -303,6 +303,7 @@ void VID_SetPalette (unsigned char *palette)
 	d_8to24table[255] &= 0xffffff;
 	nv1_palette555[255] = 0;
 	nv1_palettealpha[255] = 0;
+	nv1_palettedirty = 1;
 
 	memcpy (vid_curpal, palette, sizeof(vid_curpal));
 }

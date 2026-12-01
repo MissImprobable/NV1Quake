@@ -77,8 +77,8 @@ typedef struct
 	int		nummips;
 	qboolean	used;
 	qboolean	alpha;			/* had transparent texels */
-	unsigned short	*mip[NV1_MIPLEVELS];	/* RGB555, mip[0] is full size */
-	unsigned short	*base;			/* single allocation for the chain */
+	byte		*mip[NV1_MIPLEVELS];	/* palette indices, mip[0] is full size */
+	byte		*base;			/* single allocation for the chain */
 } nv1texture_t;
 
 extern nv1texture_t	nv1textures[MAX_NV1TEXTURES];
@@ -106,6 +106,7 @@ void NV1_UploadIntoTexture (int texnum, int width, int height, byte *data,
 
 /* 8-bit Quake palette to RGB555 */
 extern unsigned short	nv1_palette555[256];
+extern int		nv1_palettedirty;	/* tables made from it are stale */
 extern byte		nv1_palettealpha[256];
 
 /*
