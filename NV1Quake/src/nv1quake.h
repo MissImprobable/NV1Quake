@@ -226,6 +226,8 @@ extern cvar_t	nv1_worldsubdiv;
 extern cvar_t	nv1_skylayers;
 extern cvar_t	nv1_hwbeta;
 extern cvar_t	nv1_cull;
+extern cvar_t	nv1_wireframe;
+void NV1_Wire_f (void);
 extern cvar_t	nv1_surfcache;
 extern cvar_t	nv1_cacheclip;
 extern int	nv1_c_hits, nv1_c_misses;

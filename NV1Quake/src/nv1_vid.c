@@ -1058,7 +1058,39 @@ void NV1_EndRendering (void)
 #endif
 
 	if (!scr_skipupdate || block_drawing)
+	{
+#ifndef NV1_SOFT
+		extern U032		dbpipe_hidden_buffer;
+		extern NvNotification	BufferSwitched;
+		static int		frames, fails, stuck, pending, skipped;
+		static int		hits, patches;
+		U032			before = dbpipe_hidden_buffer;
+
+	/* the last switch should long be done by the time a frame is ready */
+		if (BufferSwitched.status == NV_STATUS_IN_PROGRESS)
+			pending++;
+		if (!NVLIB_FlipDBPipe (true))
+			fails++;
+		else if (dbpipe_hidden_buffer == before)
+			stuck++;
+		frames++;
+		hits += nv1_c_hits;
+		patches += nv1_c_patches;
+		nv1_c_hits = 0;
+
+		if (frames == 100)
+		{
+			DIAG_LOG (("FLIP 100 frames: %d failed, %d did not swap the buffer, "
+				"%d still pending at the end of a frame, %d skipped redraws; "
+				"buffer now %lu, %d patches %d from the cache, switch status %02X",
+				fails, stuck, pending, skipped, (unsigned long)dbpipe_hidden_buffer,
+				patches, hits, (unsigned)BufferSwitched.status));
+			frames = fails = stuck = pending = skipped = hits = patches = 0;
+		}
+#else
 		NVLIB_FlipDBPipe (true);
+#endif
+	}
 
 /* handle the mouse state when windowed if that's changed */
 	if (modestate == MS_WINDOWED)

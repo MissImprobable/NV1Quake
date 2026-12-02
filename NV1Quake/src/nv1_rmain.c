@@ -40,6 +40,7 @@ optimisation on this card that really matters.
 
 #include "quakedef.h"
 #include "nv1quake.h"
+#include "nv1_diag.h"
 
 entity_t	r_worldentity;
 
@@ -823,6 +824,90 @@ static int NV1_PatchHeader (NvSubchannel *sub, Nvu1Pt16 *cp, int hpow, int wpow,
 #endif
 
 /*
+=============================================================================
+
+  wireframe view (nv1_wireframe, F8)
+
+  Shows what the chip is really given: every patch is drawn through the same
+  QTM path as always, but its texels are a generated pattern, a flat colour
+  with a bright border along the four edges of the texel grid.  The edges are
+  the patch's own, curved where the control points curve them, and the doubled
+  corner of a triangle shows as one.
+
+=============================================================================
+*/
+
+/* 0 textures, 1 coloured quads with edges, 2 edges only */
+cvar_t	nv1_wireframe = {"nv1_wireframe", "0"};
+
+static const unsigned short	wire_colours[8] =
+{
+	0x7e10, 0x13e4, 0x10ff, 0x7fe4, 0x13ff, 0x7c9f, 0x7e84, 0x4a5f
+};
+
+static int NV1_WirePow (float extent)
+{
+	int	p = 2;
+
+	/* a texel of about three pixels makes a border of about three pixels */
+	while (p < 6 && (float)(1 << p) * 3.0f < extent)
+		p++;
+	return p;
+}
+
+static unsigned short NV1_WireScale (unsigned short c, int l)
+{
+	return (unsigned short)(((((c >> 10) & 31) * l >> 8) << 10) |
+		((((c >> 5) & 31) * l >> 8) << 5) | ((c & 31) * l >> 8));
+}
+
+static void NV1_WirePatch (Nvu1Pt16 *cp, nv1proj_t *a, nv1proj_t *b,
+	nv1proj_t *c, nv1proj_t *d, nv1texture_t *tex, qboolean lit,
+	float base, float across)
+{
+	int		hpow = NV1_WirePow (base), wpow = NV1_WirePow (across);
+	int		nmaj = 1 << hpow, nmin = 1 << wpow;
+	int		i, j, l, h;
+	unsigned short	*g = nv1_grid, fill, edge;
+	qboolean	solid = (nv1_wireframe.value < 2);
+
+/* stable from frame to frame: from the texture and where on it the patch is */
+	h = (int)(((unsigned long)tex >> 4) ^ (unsigned long)NV1_Round (a->s * 0.37f) * 31 ^
+		(unsigned long)NV1_Round (a->t * 0.53f) * 17 ^ (unsigned long)NV1_Round (b->s * 0.29f) * 7);
+	fill = wire_colours[(h ^ (h >> 3) ^ (h >> 7)) & 7];
+
+	l = 256;
+	if (lit)
+	{
+		l = (a->beta + b->beta + c->beta + d->beta) >> 9;	/* 0..255 */
+		l = 96 + l * 160 / 256;
+	}
+	fill = NV1_WireScale (fill, solid ? l * 2 / 3 : l);
+	edge = solid ? 0x7fff : fill;
+
+	for (j = 0 ; j < nmaj ; j++)
+		for (i = 0 ; i < nmin ; i++)
+		{
+			qboolean	border = (j == 0 || j == nmaj - 1 || i == 0 || i == nmin - 1);
+
+			if (solid)
+				*g++ = border ? edge : fill;
+			else
+				*g++ = border ? (unsigned short)(edge | 0x8000) : 0;
+		}
+
+	nv1_c_patches++;
+	nv1_c_texels += nmaj * nmin;
+
+	if (nv1_nosubmit.value)
+		return;
+	if (solid)
+		NVLIB_DrawQTexQuad ((U032 *)nv1_grid, wpow, hpow, cp);
+	else
+		NVLIB_DrawQTexQuadA ((U032 *)nv1_grid, wpow, hpow, cp);
+}
+
+/*
 ================
 NV1_SubmitPatch
 
@@ -947,6 +1032,12 @@ static void NV1_SubmitPatch (nv1proj_t *a, nv1proj_t *b, nv1proj_t *d,
 		w = (a->x * a->z + b->x * b->z + c->x * c->z + d->x * d->z);
 		e = (a->y * a->z + b->y * b->z + c->y * c->z + d->y * d->z);
 		CP (4, w * inv, e * inv);
+	}
+
+	if (nv1_wireframe.value)
+	{
+		NV1_WirePatch (cp, a, b, c, d, tex, lit, base, across);
+		return;
 	}
 
 /*
@@ -1357,6 +1448,9 @@ qboolean NV1_DrawCachedPolygon (nv1vert_t *v, int n, nv1texture_t *tex,
 			(cr - cl) * (cb - ct) < nv1_cacheclip.value * (r - l) * (b - t))
 			return false;
 	}
+
+	if (nv1_wireframe.value)
+		return false;		/* the plain path lights it */
 
 	sc_slots = (surfentry_t **)slots;
 	sc_key = key;
@@ -3064,9 +3158,48 @@ R_RenderView
 r_refdef must be set before the first call
 ================
 */
+/*
+================
+NV1_Wire_f
+
+F8: textures, coloured quads, bare edges, and round again.
+================
+*/
+void NV1_Wire_f (void)
+{
+	static char	*names[3] =
+	{
+		"Textures",
+		"NV1 quads\nevery patch the chip draws",
+		"NV1 patch edges"
+	};
+	int	m = ((int)nv1_wireframe.value + 1) % 3;
+
+	Cvar_SetValue ("nv1_wireframe", (float)m);
+	SCR_CenterPrint (names[m]);
+}
+
+/* default.cfg starts with unbindall, so F8 is claimed once the configs ran,
+   and only if nothing else has it */
+static void NV1_BindWire (void)
+{
+	static qboolean	bound;
+
+	if (!bound && cls.signon == SIGNONS)
+	{
+		bound = true;
+		if (!keybindings[K_F8])
+			Key_SetBinding (K_F8, "nv1_wire");
+		DIAG_LOG (("F8 is bound to: %s", keybindings[K_F8] ? keybindings[K_F8] : "(nothing)"));
+	}
+}
+
 void R_RenderView (void)
 {
+
 	double	time1 = 0, time2;
+
+	NV1_BindWire ();
 
 	if (r_norefresh.value)
 		return;

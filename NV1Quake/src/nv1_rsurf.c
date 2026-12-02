@@ -786,8 +786,8 @@ static void R_OcclNode (mnode_t *node, qboolean entsonly)
 /* returns false if the view has to be drawn the plain way */
 static qboolean R_OcclWalk (void)
 {
-	if (!r_drawworld.value || !NV1_OcclBegin ())
-		return false;
+	if (!r_drawworld.value || nv1_wireframe.value >= 2 || !NV1_OcclBegin ())
+		return false;		/* see-through edges show what is behind */
 
 	if (occ_model != cl.worldmodel || occ_numsurfs != cl.worldmodel->numsurfaces)
 		R_OcclLoad (cl.worldmodel);
