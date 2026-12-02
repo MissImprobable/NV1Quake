@@ -646,9 +646,8 @@ static const float nv1_invpow[9] =
 */
 
 /* kilobytes; -1 picks a sixteenth of the free memory, 256 to 1024.  0 is off */
-cvar_t	nv1_surfcache = {"nv1_surfcache", "-1", true};
-/* least visible share for a polygon over the screen edge to be cached; 0 never */
-cvar_t	nv1_cacheclip = {"nv1_cacheclip", "0"};
+/* not archived: a test run that turns it off must not leave it off */
+cvar_t	nv1_surfcache = {"nv1_surfcache", "-1"};
 
 typedef struct surfentry_s
 {
@@ -1416,38 +1415,11 @@ qboolean NV1_DrawCachedPolygon (nv1vert_t *v, int n, nv1texture_t *tex,
 		return true;		/* off one side of the screen */
 	if (nv1_zslab.value >= 1.5f && zmax > zmin * nv1_zslab.value)
 		return false;
-	if (any && !nv1_cacheclip.value)
-		return false;
+	if (any)
+		return false;		/* over the screen edge: the clipper draws it */
 
 	for (i = 0 ; i < n ; i++)
 		NV1_Project (&v[i], &proj[i]);
-
-/*
- * Partly off screen: the chip can clip it, at the price of sending texels
- * nobody sees.  Worth it only while most of the polygon's box is on screen.
- */
-	if (any)
-	{
-		float	l, r, t, b, cl, cr, ct, cb;
-
-		l = r = proj[0].x;
-		t = b = proj[0].y;
-		for (i = 1 ; i < n ; i++)
-		{
-			if (proj[i].x < l) l = proj[i].x;
-			if (proj[i].x > r) r = proj[i].x;
-			if (proj[i].y < t) t = proj[i].y;
-			if (proj[i].y > b) b = proj[i].y;
-		}
-		cl = (l < view_x) ? (float)view_x : l;
-		cr = (r > view_x + view_w) ? (float)(view_x + view_w) : r;
-		ct = (t < view_y) ? (float)view_y : t;
-		cb = (b > view_y + view_h) ? (float)(view_y + view_h) : b;
-
-		if (r - l > 1500 || b - t > 1500 ||
-			(cr - cl) * (cb - ct) < nv1_cacheclip.value * (r - l) * (b - t))
-			return false;
-	}
 
 	if (nv1_wireframe.value)
 		return false;		/* the plain path lights it */

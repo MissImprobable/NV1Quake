@@ -108,7 +108,7 @@ void R_Init (void)
 	extern byte *hunk_base;
 
 	Cmd_AddCommand ("timerefresh", R_TimeRefresh_f);
-	Cmd_AddCommand ("nv1_wire", NV1_Wire_f);	
+	Cmd_AddCommand ("nv1_wire", NV1_Wire_f);
 	Cmd_AddCommand ("envmap", R_Envmap_f);	
 	Cmd_AddCommand ("pointfile", R_ReadPointFile_f);	
 
@@ -145,7 +145,6 @@ void R_Init (void)
 	Cvar_RegisterVariable (&nv1_cull);
 	Cvar_RegisterVariable (&nv1_wireframe);
 	Cvar_RegisterVariable (&nv1_surfcache);
-	Cvar_RegisterVariable (&nv1_cacheclip);
 	Cvar_RegisterVariable (&nv1_occlude);
 	Cvar_RegisterVariable (&nv1_viewrect);
 	Cvar_RegisterVariable (&nv1_fullsbar);

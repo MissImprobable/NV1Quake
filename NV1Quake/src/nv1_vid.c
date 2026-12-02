@@ -760,8 +760,7 @@ static void NV1_RunBench (void)
 		{ "0.25 no occlusion",		"nv1_occlude 0" },
 		{ "0.25 no cache",		"nv1_occlude 1;nv1_surfcache 0" },
 		{ "0.25 neither",		"nv1_occlude 0" },
-		{ "0.25 cacheclip 0.5",		"nv1_occlude 1;nv1_surfcache -1;nv1_cacheclip 0.5" },
-		{ "0.35 everything on",		"nv1_cacheclip 0;nv1_subdiv 0.35" },
+		{ "0.35 everything on",		"nv1_occlude 1;nv1_surfcache -1;nv1_subdiv 0.35" },
 	};
 	int	i, k;
 	int	vis = cl_numvisedicts;
