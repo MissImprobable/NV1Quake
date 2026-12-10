@@ -22,6 +22,10 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #include "nv1quake.h"
 
+/* 1: repaint the status bar every frame, as before */
+cvar_t	nv1_fullsbar = {"nv1_fullsbar", "0"};
+
+
 
 
 /*
@@ -103,7 +107,8 @@ void R_Init (void)
 {	
 	extern byte *hunk_base;
 
-	Cmd_AddCommand ("timerefresh", R_TimeRefresh_f);	
+	Cmd_AddCommand ("timerefresh", R_TimeRefresh_f);
+	Cmd_AddCommand ("nv1_wire", NV1_Wire_f);
 	Cmd_AddCommand ("envmap", R_Envmap_f);	
 	Cmd_AddCommand ("pointfile", R_ReadPointFile_f);	
 
@@ -136,6 +141,16 @@ void R_Init (void)
 	Cvar_RegisterVariable (&nv1_showtexels);
 	Cvar_RegisterVariable (&nv1_worldsubdiv);
 	Cvar_RegisterVariable (&nv1_skylayers);
+	Cvar_RegisterVariable (&nv1_hwbeta);
+	Cvar_RegisterVariable (&nv1_cull);
+	Cvar_RegisterVariable (&nv1_wireframe);
+	Cvar_RegisterVariable (&nv1_surfcache);
+	Cvar_RegisterVariable (&nv1_occlude);
+	Cvar_RegisterVariable (&nv1_viewrect);
+	Cvar_RegisterVariable (&nv1_fullsbar);
+	Cvar_RegisterVariable (&nv1_aliasquads);
+	Cvar_RegisterVariable (&nv1_stream);
+	Cvar_RegisterVariable (&nv1_nosubmit);
 
 	R_InitParticles ();
 	R_InitParticleTexture ();

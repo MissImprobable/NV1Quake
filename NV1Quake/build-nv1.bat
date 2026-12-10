@@ -38,7 +38,9 @@ rem -otexan  optimise for speed    -zp8     8 byte packing, as MSVC used
 rem -zq      quiet                 -s       no stack overflow checks
 set INC=-i=src -i=..\WinQuake -i=%SDK%\INC -i=..\WinQuake\dxsdk\SDK\INC
 set DEF=-DWIN32 -D_WINDOWS -DGLQUAKE -DNV1_HARDWARE -DNV1_DIAG
-set CFLAGS=-bt=nt -zq -ecc -otexan -zp8 -s -w1 %DEF% %INC%
+rem -ei: enums must be int sized. Quake reads structs holding enums (.mdl, .spr)
+rem straight from disk; Watcom otherwise shrinks them to one byte.
+set CFLAGS=-bt=nt -zq -ecc -otexan -zp8 -ei -s -w1 %DEF% %INC%
 
 echo compiling the NV1 renderer...
 for %%f in (nv1_vid nv1_draw nv1_rmain nv1_rsurf nv1_warp nv1_model nv1_mesh
@@ -114,6 +116,11 @@ for %%f in (%OUT%\*.obj) do >> nv1q95.lnk echo file %%f
 rem clib3s / math387s are the STACK (cdecl) flavours of the Watcom runtime.
 rem `system nt` pulls in the register-convention ones by default, which do not
 rem carry the _sprintf style names our -ecc objects and nvlib.lib both want.
+rem The register runtime goes FIRST so it also supplies WinMainCRTStartup. If the
+rem stack flavour wins the startup, clib3r never gets its thread data and the
+rem first failed fopen() writes errno through NULL.
+>> nv1q95.lnk echo library clib3r.lib
+>> nv1q95.lnk echo library math387r.lib
 >> nv1q95.lnk echo library clib3s.lib
 >> nv1q95.lnk echo library math387s.lib
 

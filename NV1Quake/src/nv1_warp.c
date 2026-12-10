@@ -42,6 +42,7 @@ typedef struct nv1poly_s
 	struct nv1poly_s	*next;
 	struct nv1poly_s	*chain;
 	int			numverts;
+	void			**slots;	/* same layout as nv1_rsurf.c */
 	float			verts[4][7];
 } nv1poly_t;
 
@@ -253,8 +254,8 @@ void EmitWaterPolys (msurface_t *fa)
 			os = v[3];
 			ot = v[4];
 
-			s = os + turbsin[(int)((ot * 0.125 + realtime) * TURBSCALE) & 255];
-			t = ot + turbsin[(int)((os * 0.125 + realtime) * TURBSCALE) & 255];
+			s = os + turbsin[NV1_Round ((ot * 0.125 + realtime) * TURBSCALE) & 255];
+			t = ot + turbsin[NV1_Round ((os * 0.125 + realtime) * TURBSCALE) & 255];
 
 			NV1_TransformPoint (v, verts[i].xyz);
 			verts[i].s = s * sw;
