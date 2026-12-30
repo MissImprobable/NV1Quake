@@ -93,6 +93,7 @@ int			vid_default = MODE_WINDOWED;
 static int	windowed_default;
 unsigned char	vid_curpal[256*3];
 static qboolean fullsbardraw = false;
+extern qboolean	scr_drawloading;
 
 static float vid_gamma = 1.0;
 
@@ -638,6 +639,317 @@ allocates hardware objects and patchcords in the DMA channel and wires them
 into the double buffer pipe, so it is done once and never per frame.
 ===============
 */
+cvar_t	nv1_test = {"nv1_test", "0"};
+cvar_t	nv1_bench = {"nv1_bench", "0"};
+cvar_t	nv1_prof = {"nv1_prof", "0"};
+
+#if defined(__WATCOMC__) && !defined(NV1_SOFT)
+/*
+ * nv1_prof <seconds>: sampling profiler.  A 1 ms multimedia timer stops the
+ * main thread and notes its EIP; NV1PROF.BIN holds the histogram, one counter
+ * per 16 bytes of code, to be read against nv1q95.map.
+ */
+#define PROF_BASE	0x400000
+#define PROF_SIZE	0x8000			/* 512 KB of code */
+
+extern void Prof_RDTSC (unsigned long *lohi);
+#pragma aux Prof_RDTSC =	\
+	"db 0fh,31h"		\
+	"mov [ebx],eax"		\
+	"mov [ebx+4],edx"	\
+	parm [ebx] modify [eax edx];
+
+static unsigned long	prof_hist[PROF_SIZE], prof_other, prof_total;
+static HANDLE		prof_main;
+
+static void CALLBACK Prof_Tick (UINT id, UINT msg, DWORD user, DWORD a, DWORD b)
+{
+	CONTEXT		c;
+	unsigned long	i;
+
+	if (SuspendThread (prof_main) == 0xffffffff)
+		return;
+	c.ContextFlags = CONTEXT_CONTROL;
+	if (GetThreadContext (prof_main, &c))
+	{
+		prof_total++;
+		i = (c.Eip - PROF_BASE) >> 4;
+		if (i < PROF_SIZE)
+			prof_hist[i]++;
+		else
+			prof_other++;
+	}
+	ResumeThread (prof_main);
+}
+
+static void NV1_Prof (void)
+{
+	static int		state, frames;
+	static double		t0, texels, patches;
+	static unsigned long	c0[2];
+	static MMRESULT		timer;
+	unsigned long		c1[2];
+	double			t, cyc;
+	HANDLE			h;
+	DWORD			n;
+
+	frames++;
+	if (state == 0 && frames >= 8)
+	{
+		DuplicateHandle (GetCurrentProcess (), GetCurrentThread (),
+			GetCurrentProcess (), &prof_main, 0, FALSE, DUPLICATE_SAME_ACCESS);
+		timeBeginPeriod (1);
+		timer = timeSetEvent (1, 1, Prof_Tick, 0, TIME_PERIODIC);
+		state = 1;
+		frames = 0;
+		Prof_RDTSC (c0);
+		t0 = Sys_FloatTime ();
+		return;
+	}
+	if (state != 1)
+		return;
+
+	texels += nv1_c_texels;
+	patches += nv1_c_patches;
+	t = Sys_FloatTime () - t0;
+	if (t < nv1_prof.value)
+		return;
+
+	Prof_RDTSC (c1);
+	timeKillEvent (timer);
+	Sleep (20);
+	timeEndPeriod (1);
+	state = 2;
+	cyc = (double)(c1[1] - c0[1]) * 4294967296.0 + (double)c1[0] - (double)c0[0];
+
+	DIAG_LOG (("PROF %.1f s, %d frames, %.1f ms/frame, CPU %.1f MHz, %lu samples (%lu outside the exe), "
+		"%.0f patches %.0f texels per frame, timer %u",
+		t, frames, t * 1000.0 / frames, cyc / t / 1000000.0, prof_total, prof_other,
+		patches / frames, texels / frames, timer));
+	h = CreateFile ("NV1PROF.BIN", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+	if (h != INVALID_HANDLE_VALUE)
+	{
+		WriteFile (h, prof_hist, sizeof(prof_hist), &n, NULL);
+		CloseHandle (h);
+	}
+	key_dest = key_console;	/* elsewhere quit opens the menu */
+	Cbuf_AddText ("quit\n");
+}
+#endif
+
+/*
+ * nv1_bench 1: once in a level, render the same view under each configuration,
+ * log the time of each and quit.
+ */
+static void NV1_RunBench (void)
+{
+	static struct { char *name, *cmd; } c[] =
+	{
+		{ "cpu only, subdiv 0.5",	"nv1_nosubmit 1" },
+		{ "nvlib,    subdiv 0.5",	"nv1_nosubmit 0;nv1_stream 0" },
+		{ "stream,   subdiv 0.5",	"nv1_stream 1" },
+		{ "stream,   subdiv 0.35",	"nv1_subdiv 0.35" },
+		{ "stream,   subdiv 0.25",	"nv1_subdiv 0.25" },
+		{ "stream,   subdiv 0.18",	"nv1_subdiv 0.18" },
+		{ "stream,   subdiv 0.12",	"nv1_subdiv 0.12" },
+	/* nv1_worldsubdiv is not here: it only acts when a map is loaded */
+		{ "cpu only, 0.25",		"nv1_subdiv 0.25;nv1_nosubmit 1" },
+		{ "stream,   0.25 fullbright",	"nv1_nosubmit 0;r_fullbright 1" },
+		{ "stream,   0.25 no entities",	"r_fullbright 0;r_drawentities 0" },
+		{ "0.25 everything on",		"r_drawentities 1;r_fullbright 0" },
+		{ "0.25 no occlusion",		"nv1_occlude 0" },
+		{ "0.25 no cache",		"nv1_occlude 1;nv1_surfcache 0" },
+		{ "0.25 neither",		"nv1_occlude 0" },
+		{ "0.35 everything on",		"nv1_occlude 1;nv1_surfcache -1;nv1_subdiv 0.35" },
+	};
+	int	i, k;
+	int	vis = cl_numvisedicts;
+	double	t;
+
+	Cbuf_AddText ("nv1_maxsubdiv 6;nv1_subdiv 0.5;r_speeds 0\n");
+	Cbuf_Execute ();
+
+	for (i = 0 ; i < (int)(sizeof(c) / sizeof(c[0])) ; i++)
+	{
+		Cbuf_AddText (c[i].cmd);
+		Cbuf_AddText ("\n");
+		Cbuf_Execute ();
+
+		for (k = 0 ; k < 2 ; k++)	/* let things settle */
+		{
+			cl_numvisedicts = vis;	/* the world walk appends statics */
+			R_RenderView ();
+			NVLIB_FlipDBPipe (true);
+		}
+
+		nv1_c_patches = nv1_c_texels = nv1_c_polls = nv1_c_stalls = 0;
+		t = Sys_FloatTime ();
+		for (k = 0 ; k < 6 ; k++)
+		{
+			cl_numvisedicts = vis;	/* the world walk appends statics */
+			R_RenderView ();
+			NVLIB_FlipDBPipe (true);
+		}
+		t = (Sys_FloatTime () - t) / 6.0;
+
+		DIAG_LOG (("BENCH %-32s %7.1f ms  %5.1f fps  %5d patches %7d texels %7d polls %7d stalls",
+			c[i].name, t * 1000.0, 1.0 / t, nv1_c_patches,
+			nv1_c_texels, nv1_c_polls / 6, nv1_c_stalls / 6));
+	}
+
+	key_dest = key_console;	/* elsewhere quit opens the menu */
+	Cbuf_AddText ("r_drawentities 1;quit\n");
+}
+
+#ifndef NV1_SOFT
+/* the start of NVLIB's NVLIB_Nvio (SDK SRC/NVLIB/NVIO.H), which the library
+   exports as _nvio; its error notifier is the only word the chip gives us */
+typedef struct
+{
+	int		init_flag;
+	U032		defaultcolor;
+	void		*channel;
+	NvNotification	BufferError;
+} nv1_nvio_t;
+
+extern nv1_nvio_t	nvio;
+
+static void NV1_LogChipError (char *where)
+{
+	DIAG_LOG (("NV error notifier (%s): status %04X code %04X method %04X object %08lX "
+		"(status FF or more = still in progress = no error)", where,
+		(unsigned)nvio.BufferError.status,
+		(unsigned)nvio.BufferError.statusInfo,
+		(unsigned)nvio.BufferError.otherInfo16,
+		(unsigned long)nvio.BufferError.otherInfo32));
+	(void)where;
+}
+
+/*
+ * nv1_test 1: one numbered cell per primitive, so a single photo says which of
+ * the chip's paths work.
+ */
+static void NV1_TestPatch (int x, int y, int w, int h, Nvu1Pt16 *p, int tri)
+{
+	p[0].x = x;	p[0].y = y;
+	p[2].x = x;	p[2].y = y + h;
+	p[6].x = x + w;	p[6].y = tri ? y + h / 2 : y;
+	p[8].x = x + w;	p[8].y = tri ? y + h / 2 : y + h;
+	p[1].x = (p[0].x + p[2].x) / 2;	p[1].y = (p[0].y + p[2].y) / 2;
+	p[3].x = (p[0].x + p[6].x) / 2;	p[3].y = (p[0].y + p[6].y) / 2;
+	p[5].x = (p[2].x + p[8].x) / 2;	p[5].y = (p[2].y + p[8].y) / 2;
+	p[7].x = (p[6].x + p[8].x) / 2;	p[7].y = (p[6].y + p[8].y) / 2;
+	p[4].x = (p[1].x + p[7].x) / 2;	p[4].y = (p[1].y + p[7].y) / 2;
+}
+
+static void NV1_DrawTestCard (void)
+{
+	static unsigned short	tex[64 * 64], texa[16 * 16], tex16[16 * 16];
+	static qboolean		init;
+	static char		*names[12] =
+	{
+		"1 RECT", "2 IMAGE", "3 QTM 16", "4 QTM TRI", "5 QTM ALPHA",
+		"6 BLEND 100", "7 BLEND 50", "8 QTM FLIP", "9 QTM 64", "10 BTM",
+		"11 TRI", "12 QTM CLIP"
+	};
+	int		i, x, y;
+	U016		betas[9];
+	Nvu1Pt16	p[9], q[4];
+	NvuRect16	r;
+	NvuDim16	d;
+
+	if (!init)
+	{
+		for (i = 0 ; i < 64 * 64 ; i++)
+			tex[i] = (unsigned short)((((i & 8) ^ ((i >> 6) & 8)) ?
+				0x7fe0 : 0x001f));
+		for (i = 0 ; i < 16 * 16 ; i++)
+		{
+			tex16[i] = (unsigned short)(((i & 4) ^ ((i >> 4) & 4)) ?
+				0x7fe0 : 0x001f);
+			texa[i] = (unsigned short)(((i & 4) ^ ((i >> 4) & 4)) ?
+				(0x8000 | 0x7fe0) : 0);
+		}
+		DIAG_LOG (("test card: InitBTexQuad = %d", (int)NVLIB_InitBTexQuad (RGB555)));
+		DIAG_LOG (("test card: InitTriangle = %d", (int)NVLIB_InitTriangle (RGB555)));
+		init = true;
+	}
+
+	NVLIB_SetClip (NVLIB_CLIP_OFF);
+	r.x = r.y = 0;
+	r.w = 640;
+	r.h = 400;
+	NVLIB_DrawBkGnd (0x2108, &r);
+
+	for (i = 0 ; i < 12 ; i++)
+	{
+		x = 20 + (i & 3) * 155;
+		y = 20 + (i >> 2) * 125;
+
+		Draw_String (x, y, names[i]);
+		y += 12;
+		NV1_TestPatch (x, y, 120, 90, p, i == 3);
+
+		switch (i)
+		{
+		case 0:
+			r.x = x; r.y = y; r.w = 120; r.h = 90;
+			NVLIB_DrawRectangle (0x7c00, &r);
+			break;
+		case 1:
+			d.w = d.h = 64;
+			r.x = x; r.y = y; r.w = r.h = 64;
+			NVLIB_DrawImage (tex, d, r);
+			break;
+		case 2:
+		case 3:
+			NVLIB_DrawQTexQuad ((U032 *)tex16, NVLIB_WH16, NVLIB_WH16, p);
+			break;
+		case 4:
+			NVLIB_DrawQTexQuadA ((U032 *)texa, NVLIB_WH16, NVLIB_WH16, p);
+			break;
+		case 5:
+		case 6:
+		{
+			int	k;
+
+			for (k = 0 ; k < 9 ; k++)
+				betas[k] = (U016)(i == 5 ? 32767 : 16384);
+			NVLIB_DrawBlendQTexQuad ((U032 *)tex16, NVLIB_WH16, NVLIB_WH16, p, betas);
+			break;
+		}
+		case 7:
+			NV1_TestPatch (x + 120, y, -120, 90, p, 0);
+			NVLIB_DrawQTexQuad ((U032 *)tex16, NVLIB_WH16, NVLIB_WH16, p);
+			break;
+		case 8:
+			NVLIB_DrawQTexQuad ((U032 *)tex, NVLIB_WH64, NVLIB_WH64, p);
+			break;
+		case 9:
+			q[0] = p[0]; q[1] = p[2]; q[2] = p[6]; q[3] = p[8];
+			NVLIB_DrawBTexQuad ((U032 *)tex16, NVLIB_WH16, NVLIB_WH16, q);
+			break;
+		case 10:
+			q[0] = p[0]; q[1] = p[2]; q[2] = p[8];
+			NVLIB_DrawTriangle (0x03e0, q);
+			break;
+		case 11:
+			r.x = x; r.y = y; r.w = 60; r.h = 90;
+			NVLIB_SetClip (r);
+			NVLIB_DrawQTexQuad ((U032 *)tex16, NVLIB_WH16, NVLIB_WH16, p);
+			NVLIB_SetClip (NVLIB_CLIP_OFF);
+			break;
+		}
+	}
+
+	Draw_String (20, 388, "nv1_test card - photograph this");
+}
+#endif
+
+#define NV1_INIT(n, f) \
+	{ int ok = (int)NVLIB_Init##n (f); \
+	  DIAG_LOG (("NVLIB: Init" #n " = %d", ok)); (void)ok; }
+
 void NV1_DeviceInit (void)
 {
 	Con_Printf ("NV1: NVLIB 1.50, %d x %d, 32768 colours, double buffered\n",
@@ -656,12 +968,18 @@ void NV1_DeviceInit (void)
 /* RGB555 throughout.  ARGB1555 would give us a transparency bit, but the
    framebuffer is 555 and the alpha-tested textures are handled by skipping
    texels rather than by the chip. */
-	NVLIB_InitBkGnd (RGB555);
-	NVLIB_InitRectangle (RGB555);
-	NVLIB_InitImage (RGB555);
-	NVLIB_InitQTexQuad (RGB555);
-	NVLIB_InitQTexQuadA (ARGB1555);
-	NVLIB_InitBlendQTexQuad (RGB555);
+	NV1_INIT (BkGnd, RGB555);
+	NV1_INIT (Rectangle, RGB555);
+	NV1_INIT (Image, RGB555);
+#ifndef NV1_SOFT
+/* Left to itself NVLIB creates these as RGB555, which has no alpha bit: text
+   gets black boxes and every translucent rectangle hides the whole view. */
+	NV1_INIT (ImageA, ARGB1555);
+	NV1_INIT (RectangleA, ARGB1555);
+#endif
+	NV1_INIT (QTexQuad, RGB555);
+	NV1_INIT (QTexQuadA, ARGB1555);
+	NV1_INIT (BlendQTexQuad, RGB555);
 
 /*
  * Deliberately NOT NVLIB_InitQTexTri / InitLitQTexTri.  <nvlib.h> declares
@@ -673,6 +991,9 @@ void NV1_DeviceInit (void)
 
 	NVLIB_SetClip (NVLIB_CLIP_OFF);
 	DIAG_LOG (("NVLIB: device init complete"));
+#ifndef NV1_SOFT
+	NV1_LogChipError ("after init");
+#endif
 
 /*
  * Redraw the status bar every frame.
@@ -707,8 +1028,68 @@ void NV1_BeginRendering (int *x, int *y, int *width, int *height)
 
 void NV1_EndRendering (void)
 {
+	if (nv1_bench.value && cls.signon == SIGNONS && cl.worldmodel)
+	{
+		static int	settle;
+
+		if (++settle == 8)
+		{
+			NV1_RunBench ();
+			return;
+		}
+	}
+
+#if defined(__WATCOMC__) && !defined(NV1_SOFT)
+	if (nv1_prof.value && cls.signon == SIGNONS && cl.worldmodel)
+		NV1_Prof ();
+#endif
+
+#ifndef NV1_SOFT
+	if (nv1_test.value)
+		NV1_DrawTestCard ();
+	{
+		static int	n;
+
+		n++;
+		if (n == 5 || n == 200 || (n % 1000) == 0)
+			NV1_LogChipError ("frame");
+	}
+#endif
+
 	if (!scr_skipupdate || block_drawing)
+	{
+#ifndef NV1_SOFT
+		extern U032		dbpipe_hidden_buffer;
+		extern NvNotification	BufferSwitched;
+		static int		frames, fails, stuck, pending, skipped;
+		static int		hits, patches;
+		U032			before = dbpipe_hidden_buffer;
+
+	/* the last switch should long be done by the time a frame is ready */
+		if (BufferSwitched.status == NV_STATUS_IN_PROGRESS)
+			pending++;
+		if (!NVLIB_FlipDBPipe (true))
+			fails++;
+		else if (dbpipe_hidden_buffer == before)
+			stuck++;
+		frames++;
+		hits += nv1_c_hits;
+		patches += nv1_c_patches;
+		nv1_c_hits = 0;
+
+		if (frames == 100)
+		{
+			DIAG_LOG (("FLIP 100 frames: %d failed, %d did not swap the buffer, "
+				"%d still pending at the end of a frame, %d skipped redraws; "
+				"buffer now %lu, %d patches %d from the cache, switch status %02X",
+				fails, stuck, pending, skipped, (unsigned long)dbpipe_hidden_buffer,
+				patches, hits, (unsigned)BufferSwitched.status));
+			frames = fails = stuck = pending = skipped = hits = patches = 0;
+		}
+#else
 		NVLIB_FlipDBPipe (true);
+#endif
+	}
 
 /* handle the mouse state when windowed if that's changed */
 	if (modestate == MS_WINDOWED)
@@ -730,8 +1111,29 @@ void NV1_EndRendering (void)
 			}
 		}
 	}
+/*
+ * The 3D view is confined to its own rectangle, so a status bar that has been
+ * painted into both buffers stays there and id's own "only when something
+ * changed" logic works.  Repaint it while a menu or the console may have drawn
+ * over it, for a few frames afterwards, and now and then for safety.
+ */
 	if (fullsbardraw)
-		Sbar_Changed();
+	{
+		static int	settle, n;
+
+		if (nv1_fullsbar.value || !nv1_viewrect.value ||
+			key_dest != key_game || scr_con_current > 0 ||
+			cls.signon != SIGNONS || cl.intermission || scr_drawloading)
+			settle = 4;
+
+		if (settle > 0)
+		{
+			settle--;
+			Sbar_Changed ();
+		}
+		else if ((++n & 31) == 0)
+			Sbar_Changed ();
+	}
 }
 void	VID_SetPalette (unsigned char *palette)
 {
@@ -767,6 +1169,7 @@ void	VID_SetPalette (unsigned char *palette)
 	d_8to24table[255] &= 0xffffff;	/* 255 is transparent */
 	nv1_palette555[255] = 0;
 	nv1_palettealpha[255] = 0;
+	nv1_palettedirty = 1;
 
 	memcpy (vid_curpal, palette, sizeof(vid_curpal));
 }
@@ -789,27 +1192,56 @@ void VID_SetDefaultMode (void)
 }
 
 
+/*
+ * We switch to 640x400 before NvRequestVideoMode, so NvRestoreVideoMode only
+ * goes back to that, and it leaves the chip's own colormap and timing behind.
+ * Windows then believes it is already in the desktop mode and does not program
+ * the card.  Pass through a plain 8 bit mode to make the driver do a full mode
+ * set, then force the registry mode with CDS_RESET.
+ */
+#ifndef CDS_RESET
+#define CDS_RESET	0x40000000
+#endif
+
+static void VID_RestoreDesktop (void)
+{
+	DEVMODE	dm;
+	LONG	r;
+
+	memset (&dm, 0, sizeof(dm));
+	dm.dmSize = sizeof(dm);
+	dm.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT;
+	dm.dmPelsWidth = 640;
+	dm.dmPelsHeight = 480;
+	dm.dmBitsPerPel = 8;
+#ifndef NV1_SOFT
+	r = ChangeDisplaySettings (&dm, CDS_FULLSCREEN);
+	DIAG_LOG (("VID_RestoreDesktop: 640x480x8 = %ld", r));
+	Sleep (200);
+#endif
+	r = ChangeDisplaySettings (NULL, CDS_RESET);
+	DIAG_LOG (("VID_RestoreDesktop: desktop = %ld", r));
+	if (r != DISP_CHANGE_SUCCESSFUL)
+		ChangeDisplaySettings (NULL, 0);
+}
+
 void	VID_Shutdown (void)
 {
-   	HGLRC hRC;
-   	HDC	  hDC;
-
 	if (vid_initialized)
 	{
 		vid_canalttab = false;
 		NVLIB_DestroyQTexQuad ();
+		NVLIB_DestroyQTexQuadA ();
 		NVLIB_DestroyBlendQTexQuad ();
 		NVLIB_DestroyImage ();
+		NVLIB_DestroyImageA ();
 		NVLIB_DestroyRectangle ();
 		NVLIB_DestroyBkGnd ();
 		NVLIB_DestroyDBPipe ();
 		NvRestoreVideoMode ();
 
-		if (hDC && dibwindow)
-			ReleaseDC(dibwindow, hDC);
-
 		if (modestate == MS_FULLDIB)
-			ChangeDisplaySettings (NULL, 0);
+			VID_RestoreDesktop ();
 
 
 		AppActivate(false, false);
@@ -1533,6 +1965,9 @@ void	VID_Init (unsigned char *palette)
 	Cvar_RegisterVariable (&vid_nopageflip);
 	Cvar_RegisterVariable (&_vid_wait_override);
 	Cvar_RegisterVariable (&nv1_vidmem);
+	Cvar_RegisterVariable (&nv1_test);
+	Cvar_RegisterVariable (&nv1_bench);
+	Cvar_RegisterVariable (&nv1_prof);
 
 /* -vidmem <megabytes>: an Edge 3D 2200 with both expansion modules has 2 */
 	if (COM_CheckParm("-vidmem"))
@@ -1932,4 +2367,14 @@ void VID_MenuKey (int key)
 	default:
 		break;
 	}
+}
+
+/* physical memory still free, for sizing caches */
+int NV1_FreeKB (void)
+{
+	MEMORYSTATUS	ms;
+
+	ms.dwLength = sizeof(ms);
+	GlobalMemoryStatus (&ms);
+	return (int)(ms.dwAvailPhys / 1024);
 }

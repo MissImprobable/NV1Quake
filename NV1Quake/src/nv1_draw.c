@@ -48,6 +48,7 @@ int		numnv1textures;
 nv1texture_t	*nv1_currenttexture;
 
 unsigned short	nv1_palette555[256];
+int		nv1_palettedirty = 1;
 byte		nv1_palettealpha[256];
 
 int		currenttexture = -1;
@@ -197,60 +198,121 @@ static void NV1_ResampleIndexed (byte *in, int inwidth, int inheight,
 
 /*
 ================
+NV1_NearestIndex
+
+Palette index closest to an RGB555 colour.  The 32768 entry table is filled on
+demand: a map only ever averages to a few thousand different colours, so this
+costs a fraction of building the whole table up front.  255 is the transparent
+index and is never returned.
+================
+*/
+static byte		nv1_inverse[32768];
+static byte		nv1_inverseset[32768 / 8];
+static unsigned short	nv1_inversepal[256];
+
+static int NV1_NearestIndex (int c)
+{
+	int	i, r, g, b, d, best, bestd;
+
+	if (nv1_inverseset[c >> 3] & (1 << (c & 7)))
+		return nv1_inverse[c];
+
+	best = 0;
+	bestd = 1 << 30;
+
+	for (i = 0 ; i < 255 ; i++)
+	{
+		r = ((nv1_palette555[i] >> 10) & 31) - (c >> 10);
+		d = r * r;
+		if (d >= bestd)
+			continue;
+		g = ((nv1_palette555[i] >> 5) & 31) - ((c >> 5) & 31);
+		d += g * g;
+		if (d >= bestd)
+			continue;
+		b = (nv1_palette555[i] & 31) - (c & 31);
+		d += b * b;
+		if (d < bestd)
+		{
+			bestd = d;
+			best = i;
+			if (!d)
+				break;
+		}
+	}
+
+	nv1_inverse[c] = (byte)best;
+	nv1_inverseset[c >> 3] |= (byte)(1 << (c & 7));
+	return best;
+}
+
+/*
+================
 NV1_BuildMipChain
 
-Box filter in RGB555.  Mips exist here for cache behaviour rather than for
-image quality: the resampler strides through the source texture, so a level
-that roughly matches the on-screen size is the difference between staying in
-cache and walking a 128K wall texture at random.
+Box filter in RGB555, each level stored as the nearest palette indices.  The
+averages are carried from level to level in full, so the palette's error does
+not accumulate.  0xffff marks a transparent texel.
+
+Mips exist here for cache behaviour as much as for image quality: the resampler
+strides through the source texture, so a level that roughly matches the on
+screen size is the difference between staying in cache and walking a 64K wall
+texture at random.
 ================
 */
 static void NV1_BuildMipChain (nv1texture_t *t)
 {
-	int	level;
-	int	keyed = t->alpha;
+	unsigned short	*avg;
+	int		level, i, npix;
+	int		keyed = t->alpha;
+
+	if (memcmp (nv1_inversepal, nv1_palette555, sizeof(nv1_inversepal)))
+	{
+		memcpy (nv1_inversepal, nv1_palette555, sizeof(nv1_inversepal));
+		memset (nv1_inverseset, 0, sizeof(nv1_inverseset));
+	}
+
+	npix = t->width * t->height;
+	avg = (unsigned short *)malloc (npix * sizeof(unsigned short));
+	if (!avg)
+		Sys_Error ("Out of memory loading textures (NV1_BuildMipChain).\n"
+			"Free up RAM, or run with a smaller -mem to leave more room for textures.");
+
+	for (i = 0 ; i < npix ; i++)
+		avg[i] = (unsigned short)((keyed && t->mip[0][i] == 255) ?
+			0xffff : nv1_palette555[t->mip[0][i]]);
 
 	for (level = 1 ; level < t->nummips ; level++)
 	{
-		unsigned short	*src = t->mip[level - 1];
-		unsigned short	*dst = t->mip[level];
+		byte		*dst = t->mip[level];
+		unsigned short	*out = avg;	/* safe in place: writes trail reads */
 		int		sw = t->width >> (level - 1);
 		int		sh = t->height >> (level - 1);
 		int		dw = sw >> 1;
 		int		dh = sh >> 1;
-		int		x, y;
-
-		if (dw < 1) dw = 1;
-		if (dh < 1) dh = 1;
+		int		x, y, k, r, g, b, n, c;
 
 		for (y = 0 ; y < dh ; y++)
 		{
-			unsigned short	*r0 = src + (y * 2) * sw;
-			unsigned short	*r1 = (sh > 1) ? r0 + sw : r0;
+			unsigned short	*r0 = avg + (y * 2) * sw;
+			unsigned short	*r1 = r0 + sw;
 
 			for (x = 0 ; x < dw ; x++)
 			{
-				int	x0 = x * 2;
-				int	x1 = (sw > 1) ? x0 + 1 : x0;
-				int	r, g, b, n;
 				unsigned short	q[4];
-				int		k;
 
-				q[0] = r0[x0]; q[1] = r0[x1];
-				q[2] = r1[x0]; q[3] = r1[x1];
+				q[0] = r0[0];	q[1] = r0[1];
+				q[2] = r1[0];	q[3] = r1[1];
+				r0 += 2;
+				r1 += 2;
 
 				r = g = b = n = 0;
 
 				for (k = 0 ; k < 4 ; k++)
 				{
-				/*
-				 * Averaging a cut-out texture across the alpha
-				 * bit would bleed the transparent colour into
-				 * the edges, so only opaque texels contribute
-				 * and the result is transparent only if all
-				 * four were.
-				 */
-					if (keyed && !(q[k] & 0x8000))
+				/* only opaque texels contribute, or the
+				   transparent colour would bleed into edges */
+					if (q[k] == 0xffff)
 						continue;
 
 					r += (q[k] >> 10) & 0x1f;
@@ -261,23 +323,30 @@ static void NV1_BuildMipChain (nv1texture_t *t)
 
 				if (!n)
 				{
-					dst[y * dw + x] = 0;
+					*out++ = 0xffff;
+					*dst++ = 255;
 					continue;
 				}
 
-				dst[y * dw + x] = (unsigned short)
-					((keyed ? 0x8000 : 0) |
-					 (((r / n) << 10) | ((g / n) << 5) | (b / n)));
+				if (n == 4)
+					c = ((r >> 2) << 10) | ((g >> 2) << 5) | (b >> 2);
+				else
+					c = ((r / n) << 10) | ((g / n) << 5) | (b / n);
+
+				*out++ = (unsigned short)c;
+				*dst++ = (byte)NV1_NearestIndex (c);
 			}
 		}
 	}
+
+	free (avg);
 }
 
 /*
 ================
 NV1_UploadIndexed
 
-Convert 8-bit indexed Quake data into an RGB555 mip chain.  Non power of two
+Build a mip chain of 8-bit indexed data.  Non power of two
 sources are scaled, because a patch's texel grid is a power of two by
 definition and because masking u and v is how we get GL_REPEAT for free.
 ================
@@ -287,9 +356,9 @@ static void NV1_UploadIndexed (nv1texture_t *t, int width, int height,
 {
 	int		w, h;
 	int		maxsize;
-	int		i, npix, total, level;
+	int		npix, total, level;
 	byte		*scaled;
-	unsigned short	*out;
+	byte		*out;
 
 	maxsize = (int)nv1_maxtexture.value;
 	if (maxsize > 256) maxsize = 256;
@@ -327,7 +396,7 @@ static void NV1_UploadIndexed (nv1texture_t *t, int width, int height,
 
 	if (t->base)
 		free (t->base);
-	t->base = (unsigned short *)malloc (total * sizeof(unsigned short));
+	t->base = (byte *)malloc (total);
 	if (!t->base)
 		Sys_Error ("Out of memory loading textures (NV1_UploadIndexed).\n"
 			"Free up RAM, or run with a smaller -mem to leave more room for textures.");
@@ -360,29 +429,11 @@ static void NV1_UploadIndexed (nv1texture_t *t, int width, int height,
 		data = scaled;
 	}
 
-	if (alpha)
-	{
-	/*
-	 * ARGB1555.  Quake marks cut-out texels with palette index 255, and
-	 * bit 15 is the chip's alpha bit, so the two map straight onto each
-	 * other: set for "draw this", clear for "skip it".  This is what
-	 * sprites and the fence textures need, and without it a sprite draws
-	 * its transparent border as a black box.
-	 */
-		for (i = 0 ; i < npix ; i++)
-		{
-			if (data[i] == 255)
-				t->mip[0][i] = 0;
-			else
-				t->mip[0][i] = (unsigned short)
-					(0x8000 | nv1_palette555[data[i]]);
-		}
-	}
-	else
-	{
-		for (i = 0 ; i < npix ; i++)
-			t->mip[0][i] = nv1_palette555[data[i]];
-	}
+/*
+ * Stored as palette indices.  Colour, light and, for cut-outs, the alpha bit
+ * (index 255 clears it) all come from one table lookup when a patch is drawn.
+ */
+	memcpy (t->mip[0], data, npix);
 
 	if (scaled)
 		free (scaled);
@@ -607,6 +658,7 @@ void Draw_Init (void)
 	byte		*dest, *src;
 	int		start;
 	byte		*ncdata;
+	byte		*scaled;
 	nv1pic_t	*np;
 	char		ver[40];
 
@@ -668,12 +720,21 @@ void Draw_Init (void)
 	for (x = 0 ; x < y ; x++)
 		Draw_CharToConback (ver[x], dest + (x << 3));
 
-	conback->width = cb->width;
-	conback->height = cb->height;
+/*
+ * The real NVLIB_DrawImage does not scale: it sends texels 1:1 and the
+ * destination size only crops (SDK SRC/NVLIB/IMAGE.C).  So the background is
+ * stretched to the screen here, once.
+ */
 	ncdata = cb->data;
+	scaled = (byte *)malloc (vid.width * vid.height);
+	if (!scaled)
+		Sys_Error ("Draw_Init: out of memory");
+	NV1_ResampleIndexed (ncdata, cb->width, cb->height, scaled,
+		vid.width, vid.height);
 
 	np = (nv1pic_t *)conback->data;
-	NV1_MakePic (np, conback->width, conback->height, ncdata);
+	NV1_MakePic (np, vid.width, vid.height, scaled);
+	free (scaled);
 
 	conback->width = vid.width;
 	conback->height = vid.height;
@@ -790,9 +851,9 @@ void Draw_AlphaPic (int x, int y, qpic_t *pic, float alpha)
  * NV1 blends against the framebuffer with a beta value rather than a per-pixel
  * alpha.  Set the clamp, draw, put it back.
  */
-	NVLIB_SetBetaClamp ((unsigned short)(alpha * 65535.0));
+	NV1_SetBetaClamp ((unsigned short)(alpha * 65535.0));
 	NV1_BlitPic (x, y, np->width, np->height, np, true);
-	NVLIB_SetBetaClamp (65535);
+	NV1_SetBetaClamp (65535);
 }
 
 /*
@@ -844,28 +905,29 @@ void Draw_TransPicTranslate (int x, int y, qpic_t *pic, byte *translation)
 	if (!menuplyr_width || !menuplyr_height)
 		return;
 
-	for (v = 0 ; v < 64 ; v++)
+/* native size: the blitter cannot scale */
+	for (v = 0 ; v < menuplyr_height ; v++)
 	{
-		src = &menuplyr_pixels[((v * menuplyr_height) >> 6) * menuplyr_width];
+		src = &menuplyr_pixels[v * menuplyr_width];
 
-		for (u = 0 ; u < 64 ; u++)
+		for (u = 0 ; u < menuplyr_width ; u++)
 		{
-			p = src[(u * menuplyr_width) >> 6];
+			p = src[u];
 
 			if (p == 255)
-				trans[v * 64 + u] = 0;
+				trans[v * menuplyr_width + u] = 0;
 			else
-				trans[v * 64 + u] = (unsigned short)
+				trans[v * menuplyr_width + u] = (unsigned short)
 					(0x8000 | nv1_palette555[translation[p]]);
 		}
 	}
 
-	size.w = 64;
-	size.h = 64;
+	size.w = (unsigned short)menuplyr_width;
+	size.h = (unsigned short)menuplyr_height;
 	dest.x = (short)x;
 	dest.y = (short)y;
-	dest.w = (unsigned short)pic->width;
-	dest.h = (unsigned short)pic->height;
+	dest.w = size.w;
+	dest.h = size.h;
 
 	NVLIB_DrawImageA (trans, size, dest);
 }
@@ -896,9 +958,9 @@ void Draw_ConsoleBackground (int lines)
 		NVLIB_DrawImage (np->data, size, dest);
 	else
 	{
-		NVLIB_SetBetaClamp ((unsigned short)((float)(1.2 * lines) / y * 65535.0));
+		NV1_SetBetaClamp ((unsigned short)((float)(1.2 * lines) / y * 65535.0));
 		NVLIB_DrawImageA (np->data, size, dest);
-		NVLIB_SetBetaClamp (65535);
+		NV1_SetBetaClamp (65535);
 	}
 }
 
@@ -972,9 +1034,9 @@ void Draw_FadeScreen (void)
 	rect.w = (unsigned short)vid.width;
 	rect.h = (unsigned short)vid.height;
 
-	NVLIB_SetBetaClamp ((unsigned short)(0.8 * 65535.0));
+	NV1_SetBetaClamp ((unsigned short)(0.8 * 65535.0));
 	NVLIB_DrawRectangleA (0, &rect);
-	NVLIB_SetBetaClamp (65535);
+	NV1_SetBetaClamp (65535);
 
 	Sbar_Changed ();
 }

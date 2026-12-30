@@ -77,8 +77,8 @@ typedef struct
 	int		nummips;
 	qboolean	used;
 	qboolean	alpha;			/* had transparent texels */
-	unsigned short	*mip[NV1_MIPLEVELS];	/* RGB555, mip[0] is full size */
-	unsigned short	*base;			/* single allocation for the chain */
+	byte		*mip[NV1_MIPLEVELS];	/* palette indices, mip[0] is full size */
+	byte		*base;			/* single allocation for the chain */
 } nv1texture_t;
 
 extern nv1texture_t	nv1textures[MAX_NV1TEXTURES];
@@ -106,6 +106,7 @@ void NV1_UploadIntoTexture (int texnum, int width, int height, byte *data,
 
 /* 8-bit Quake palette to RGB555 */
 extern unsigned short	nv1_palette555[256];
+extern int		nv1_palettedirty;	/* tables made from it are stale */
 extern byte		nv1_palettealpha[256];
 
 /*
@@ -145,6 +146,22 @@ typedef struct
 	int		beta;		/* 0 .. 32767, S1.15 light */
 } nv1vert_t;
 
+/*
+ * Float to int, rounding to nearest, without touching the FPU control word.
+ * A plain cast makes Watcom call __CHP, which switches the control word twice
+ * and costs about 60 cycles.
+ */
+#ifdef __WATCOMC__
+extern int NV1_Round (double x);
+#pragma aux NV1_Round =			\
+	"sub	esp,4"			\
+	"fistp	dword ptr [esp]"	\
+	"pop	eax"			\
+	parm [8087] value [eax] modify exact [eax];
+#else
+#define NV1_Round(x)	((int)floor ((double)(x) + 0.5))
+#endif
+
 /* beta is S1.15 */
 #define NV1_BETAONE		32767
 
@@ -176,7 +193,6 @@ void NV1_TransformPoint (vec3_t in, vec3_t viewout);
 void NV1_DrawPolygon (nv1vert_t *verts, int numverts, nv1texture_t *tex,
 	qboolean lit);
 void NV1_DrawSolidPolygon (nv1vert_t *verts, int numverts, int color);
-int  NV1_ClipPolygon (nv1vert_t *in, int numin, nv1vert_t *out);
 
 /*
  * Entities are filed per leaf and drawn from inside the world walk, so they
@@ -208,6 +224,42 @@ extern cvar_t	nv1_zslab;
 extern cvar_t	nv1_maxtexture;
 extern cvar_t	nv1_worldsubdiv;
 extern cvar_t	nv1_skylayers;
+extern cvar_t	nv1_hwbeta;
+extern cvar_t	nv1_cull;
+extern cvar_t	nv1_wireframe;
+void NV1_Wire_f (void);
+extern cvar_t	nv1_surfcache;
+extern int	nv1_c_hits, nv1_c_misses;
+int  NV1_FreeKB (void);
+void NV1_CacheNewMap (void);
+void NV1_SurfaceBetas (int *beta);
+qboolean NV1_DrawCachedPolygon (nv1vert_t *v, int n, nv1texture_t *tex,
+	qboolean lit, void **slots, int key);
+extern cvar_t	nv1_occlude;
+extern int	nv1_c_occfaces, nv1_c_occboxes;
+qboolean NV1_OcclBegin (void);
+qboolean NV1_OcclFace (float *verts, int n);
+qboolean NV1_OcclBox (vec3_t mins, vec3_t maxs);
+qboolean NV1_OcclLeafEntities (int leafnum);
+void NV1_OcclEarlyEntities (void);
+void NV1_MarkEntityNodes (int *stamp, int frame);
+extern cvar_t	nv1_viewrect;
+extern cvar_t	nv1_fullsbar;
+extern cvar_t	nv1_aliasquads;
+extern cvar_t	nv1_stream;
+extern cvar_t	nv1_nosubmit;
+extern int	nv1_c_polls, nv1_c_stalls;
+
+/*
+ * On the chip the "beta clamp" is the smallest beta the blender will use, a
+ * brightness floor (SDK BLEND.C).  The emulator treats it as an opacity, so
+ * only there may the 2D code drive it; on hardware it stays at zero.
+ */
+#ifdef NV1_SOFT
+#define NV1_SetBetaClamp(v)	NVLIB_SetBetaClamp (v)
+#else
+#define NV1_SetBetaClamp(v)	((void)0)
+#endif
 
 extern cvar_t	gl_subdivide_size;
 

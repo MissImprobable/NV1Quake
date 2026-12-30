@@ -303,6 +303,7 @@ void VID_SetPalette (unsigned char *palette)
 	d_8to24table[255] &= 0xffffff;
 	nv1_palette555[255] = 0;
 	nv1_palettealpha[255] = 0;
+	nv1_palettedirty = 1;
 
 	memcpy (vid_curpal, palette, sizeof(vid_curpal));
 }
@@ -403,6 +404,7 @@ void NV1_DeviceInit (void)
 	NVLIB_InitImage (RGB555);
 	DIAG_LOG (("NVLIB: InitImageA"));
 	NVLIB_InitImageA (ARGB1555);
+	NVLIB_InitRectangleA (ARGB1555);
 	DIAG_LOG (("NVLIB: InitQTexQuad"));
 	NVLIB_InitQTexQuad (RGB555);
 	DIAG_LOG (("NVLIB: InitQTexQuadA"));
@@ -465,4 +467,10 @@ void NV1_EndRendering (void)
  * vanish between changes.  This is what glquake's fullsbardraw does.
  */
 	Sbar_Changed ();
+}
+
+/* no cheap answer under an extender: take the smallest cache */
+int NV1_FreeKB (void)
+{
+	return 0;
 }
