@@ -14,14 +14,15 @@ See `../CHANGELOG.md` for the full design record.
 ## Building
 
     build.bat        -> nv1quake.exe   software NV1, runs on a modern PC
-    build-nv1.bat    -> nv1q95.exe     real NV1 hardware, Windows 95
+    build-nv1.bat    -> nv1q95.exe     real NV1 hardware, Windows 95/98
+    build-dos.bat    -> nv1qdos.exe    real NV1 hardware, DOS4GW
 
-The first uses MSVC and links `nvsoft/`. The second uses **Open Watcom** and
-links NVIDIA's shipped `nvlib.lib` — no emulator in it at all. Watcom because a
+The first uses MSVC and links `nvsoft/`. The other two use **Open Watcom** and
+link NVIDIA's shipped libraries — no emulator in them at all. Watcom because a
 modern MSVC binary cannot run on Windows 95, and because the SDK ships Watcom
 flavours of its import libraries.
 
-Both are 32-bit x86 ANSI C on plain command lines. `nv1q95.exe` is verified as
+All are 32-bit x86 ANSI C on plain command lines. `nv1q95.exe` is verified as
 an i386 PE, Windows GUI subsystem, subsystem version 4.0, statically linked
 runtime, importing `NVAPI.DLL` and `NVVIDMOD.DLL`.
 
@@ -43,8 +44,9 @@ Needs `id1/PAK0.PAK` (and `PAK1.PAK` for registered) under the base directory:
 | `src/GL/` | type-only shim so id's `glquake.h` still compiles (see below) |
 | `nvsoft/` | **phase 1 only** — software NV1, emulates the chip |
 
-Nothing under `WinQuake/`, `QW/`, `qw-qc/` or `NV1/` is modified. The port
-compiles ~40 shared files straight out of `WinQuake/`.
+The port compiles ~40 shared files straight out of `WinQuake/`. The only edits
+there are the `NV1_DIAG` logging hooks in `common.c`, `host.c`, `sys_win.c` and
+`zone.c`; nothing under `QW/`, `qw-qc/` or `NV1/` is modified.
 
 ### Why `src/GL/gl.h` exists
 
@@ -59,11 +61,14 @@ interface lives separately in `src/nv1quake.h`.
 
 1. **Phase 1 (done)** — renderer against the real NVLIB API, plus a software
    NV1 so it runs and can be iterated on a modern machine.
-2. **Phase 2 (builds, never run)** — Win95 build linking the real `nvlib.lib`.
-   Waiting on hardware.
-3. **Phase 3 (not started)** — DOS build against `nvlibdos.lib` + `nvrm.lib` +
-   DOS4GW. Closer than it was now that Watcom is in place, and the DOS library
-   is Watcom-built so the MSVC runtime shim would not be needed.
+2. **Phase 2 (runs on hardware)** — Win95/98 build linking the real `nvlib.lib`.
+   Brought up on a Diamond Edge 3D by
+   [Łukasz Zmysło (ZMASLO)](https://github.com/ZMASLO), who also did the
+   optimisation work: see
+   [pull request 1](https://github.com/MissImprobable/NV1Quake/pull/1).
+3. **Phase 3 (builds, not working on hardware yet)** — DOS build against
+   `nvlibdos.lib` + `nvrm.lib` + DOS4GW. v0.12 stopped inside
+   `NvRequestVideoMode` on a real machine; not retested since.
 
 ## Known issues
 
@@ -74,7 +79,10 @@ interface lives separately in `src/nv1quake.h`.
   Flagged for a future pass.
 - Water is opaque; the patch path's transparency is one bit, not a blend.
 - Screenshots and `envmap` need a framebuffer readback that is not wired up.
-- `src/nv1_snd.c` (audio through the NV1's own engine) has never been run.
+- Sound through the NV1's own engine (`src/nv1_snd.c`) is unproven: on the one
+  machine tested, starting without `-nosound` hung at sound initialisation.
+- On hardware, translucent rectangles (damage flash, underwater tint, menu
+  dimming) are probably not drawn: see `../ISSUES.md`.
 
 ## Command-line flags
 
@@ -110,5 +118,29 @@ and texels per frame; `nv1_showtexels 1` reports just those.
 
 `-vidmem 2` sets the last one from the command line.
 
-Measured baseline: `demo1` at 640x400 — 969 frames, 44.3 s, 21.9 fps in the
-software emulator, ~1,100 patches and ~650,000 texels per frame.
+These came with the real-hardware work. The first five turn an optimisation off
+when set to 0 (`nv1_fullsbar`: when set to 1):
+
+| cvar | default | effect |
+|---|---|---|
+| `nv1_occlude` | 1 | skip surfaces and entities hidden behind nearer ones |
+| `nv1_surfcache` | -1 | cache of lit wall texels, in KB. -1 picks 256-1024 from free memory (always 256 on DOS). Read at map load; 0 is off |
+| `nv1_aliasquads` | 1 | draw pairs of model triangles as one patch |
+| `nv1_viewrect` | 1 | keep the 3D view above the status bar |
+| `nv1_fullsbar` | 0 | 1 repaints the status bar every frame |
+| `nv1_cull` | 1 | skip model triangles facing away |
+| `nv1_stream` | 1 | Win95: write texels straight to the chip instead of through NVLIB |
+| `nv1_hwbeta` | 0 | 1 lights with the chip's beta blending (black on the tested card) |
+| `nv1_wireframe` | 0 | 1 coloured quads, 2 edges only. F8 (`nv1_wire`) cycles it |
+
+Diagnostics:
+
+| cvar | builds | effect |
+|---|---|---|
+| `nv1_bench 1` | Win95, emulated | time one view under each setting, log it, then quit. Use with `-diag` |
+| `nv1_prof <seconds>` | Win95 | sampling profiler; writes `NV1PROF.BIN`, to read against `nv1q95.map` |
+| `nv1_test 1` | Win95 | test card with one numbered cell per drawing primitive |
+| `nv1_nosubmit 1` | all | do the CPU work but draw no patches |
+
+Measured baseline: `timedemo demo1` at 640x400 — 969 frames, 11.4 s, 84.8 fps in
+the software emulator. The October build does 27.1 fps on the same PC.

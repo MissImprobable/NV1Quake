@@ -1,6 +1,6 @@
 # nv1Quake — open issues and ideas
 
-Snapshot as of 2026-09-08. Written as a handoff: read this first when picking
+Snapshot as of 2026-12-31. Written as a handoff: read this first when picking
 the project back up.
 
 `CHANGELOG.md` has the full design record and everything already solved.
@@ -16,15 +16,15 @@ Three builds, all of which compile and link cleanly right now:
 | Build | Command | Output | State |
 |---|---|---|---|
 | Software NV1 (Windows 11) | `build.bat` | `NV1Quake\nv1quake.exe` | **Works, playable** |
-| Real NV1, Windows 95 | `build-nv1.bat` | `NV1Quake\nv1q95.exe` | Links; **never run** |
-| Real NV1, DOS4GW | `build-dos.bat` | `NV1Quake\nv1qdos.exe` | Pak/startup bug fixed (#1); never run on hardware |
+| Real NV1, Windows 95/98 | `build-nv1.bat` | `NV1Quake\nv1q95.exe` | **Runs on a real NV1** (#4) |
+| Real NV1, DOS4GW | `build-dos.bat` | `NV1Quake\nv1qdos.exe` | v0.12 stopped in the video mode switch on hardware (#4) |
 
 Ready-to-run folders are in `Release\`:
 `NV1Quake-Emulated\` (Windows 11), `NV1Quake\` (Win95), `NV1Quake-DOS\` (DOS).
 Each has `id1\` and a README.
 
-Baseline performance (software build, `demo1`, 640×400): 969 frames, 44.3 s,
-**21.9 fps**, ~1,100 patches and ~650,000 texels per frame.
+Baseline performance (software build, `timedemo demo1`, 640×400): 969 frames,
+11.4 s, **84.8 fps** (2026-12-31). The October build does 27.1 fps on the same PC.
 
 ---
 
@@ -185,13 +185,27 @@ nothing.
 
 ---
 
-## 4. Neither hardware build has ever run
+## 4. Hardware builds
 
-`nv1q95.exe` links against the real `nvlib.lib` and is verified as an i386 PE,
-Windows GUI subsystem, subsystem version 4.0, statically linked runtime,
-importing `NVAPI.DLL` and `NVVIDMOD.DLL`. But nothing has driven an actual NV1.
+**Windows 95/98: runs.** Łukasz Zmysło (ZMASLO) brought `nv1q95.exe` up on a
+Diamond Edge 3D (1 MB, Windows 98 SE, Pentium 200 MMX), 13.1 fps on map `start`:
+<https://github.com/MissImprobable/NV1Quake/pull/1>. Still open:
 
-When the card arrives:
+- **Translucent rectangles probably do not show on the chip** (from reading the
+  code, not seen on a card). `NVLIB_InitRectangleA` is now ARGB1555, but
+  `R_PolyBlend` and `Draw_FadeScreen` pass a colour with bit 15 clear, which
+  means transparent. The damage flash, underwater tint and menu dimming would
+  then be missing. Setting bit 15 would paint a solid rectangle instead, so this
+  needs another method, such as folding the tint into the light table.
+- One full-screen flicker was seen with an intermediate build and never
+  reproduced. `-diag` logs buffer flip counters every 100 frames.
+
+**DOS: not working yet.** v0.12 on a real machine got as far as `VID_Init`; its
+`NV1DIAG.LOG` ends on the call to `NvRequestVideoMode`. The hardware work above
+also touches the DOS build (`-ei`, ARGB1555 rectangles, shared renderer), which
+compiles but has not been run on hardware since.
+
+Setup notes for a new machine:
 
 - Install the NVIDIA/Diamond Win95 driver and resource manager first
   (`NVAPI.DLL` comes from it; `NVVIDMOD.DLL` is shipped in `Release\NV1Quake\`).
@@ -206,8 +220,8 @@ When the card arrives:
 
 - **Win95:** `src\nv1_snd.c` drives the NV1's own audio engine through NVLIB
   (the Edge 3D is a multimedia card — wavetable synth and Saturn game port on
-  the same chip). It compiles and links. **It has never executed.** If it
-  misbehaves, `-nosound` is the fallback.
+  the same chip). On the one real machine tested, starting by double-click
+  **hangs at sound initialisation**; `-nosound` avoids it. Cause unknown.
 - **DOS:** there is no sound at all. The DOS build links `snd_null.c`. Bringing
   `nv1_snd.c` up on DOS needs the DOS resource manager's audio path; the NVLIB
   audio API is the same, so it is mostly a matter of guarding the Win32-only
@@ -239,12 +253,9 @@ When the card arrives:
 
 ## 7. Ideas / nice-to-haves
 
-- **Texture cache for the resampler.** Right now every patch resamples its
-  texture into the grid from scratch, every frame. NVLIB itself offers
-  `NVLIB_DrawCachedQTexTri` + `NVLIB_WarpTextureTriToRect` for exactly this.
-  For static world surfaces whose subdivision has not changed, the grid could
-  be cached and re-streamed. On real hardware this is potentially the single
-  biggest win available, because it attacks the texel budget directly.
+- **Texture cache for the resampler: done in v0.13** for wall patches
+  (`nv1_surfcache`). Polygons over the screen edge were tried too and gained
+  nothing on the card.
 - **Hysteresis on subdivision selection** — see #3.
 - **`ControlPointOut12d4`.** The hardware class has a S12.4 *subpixel* control
   point path that NVLIB never uses (it only writes the integer
@@ -287,12 +298,11 @@ The installers live in `NV1Quake\installers\` (see its README). Open items:
 
 ## Notes for whoever resumes
 
-- **Nothing under `WinQuake\`, `QW\`, `qw-qc\` or `NV1\` has been modified**,
-  and it should stay that way. All the tricks that make that possible are
+- **Nothing under `QW\`, `qw-qc\` or `NV1\` has been modified**, and `WinQuake\`
+  only has the `NV1_DIAG` logging hooks; it should stay that way. All the tricks that make that possible are
   documented in `CHANGELOG.md` (the `src\GL\` type shim, `nv1_errno.h`,
   `nv1_w32compat.h`, `nv1_compat.h`, the `WINDED` trick, `nv1_fpu.c`,
   `nv1_sndc.c`, `nv1_msvcrt.c`).
 - Toolchains: **MSVC (VS 18)** for the software build, **Open Watcom 2.0**
   (`C:\WATCOM`) for both hardware builds. DOSBox 0.74-3 is installed and
   `tools\dosbox.conf` is set up to mount `Release\NV1Quake-DOS` and run it.
-- Nothing is committed to git yet.

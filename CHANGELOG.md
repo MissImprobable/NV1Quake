@@ -21,6 +21,48 @@ builds. `nvsoft` is development scaffolding but is held to the same standard.
 
 ---
 
+## v0.13
+
+### Fixed: the Windows 95/98 version now runs on a real NV1 (2026-12-31)
+
+**User-facing:** The Windows 95/98 version of nv1Quake now runs on a real NV1 card. It has been played on a Diamond Edge 3D under Windows 98. It also puts your normal desktop back properly when you quit. This is the work of Łukasz Zmysło (ZMASLO), who did it on his own hardware and sent it to us. Thank you! If the game hangs while starting, run it with `-nosound`.
+
+**Applies to:** Win95
+
+**Implementation:** Pull request 1, commit 07fbe05. `build-nv1.bat` links `clib3r`/`math387r` before `clib3s`/`math387s` so the register runtime supplies `WinMainCRTStartup`; otherwise the first failed `fopen` wrote errno through NULL. `-ei` makes enums int-sized (also in `build-dos.bat`), because .mdl/.spr structs with enums are read straight from disk. `NVLIB_DrawImage` does not scale, so the console background is prescaled and the player preview is drawn at native size. ImageA/RectangleA are initialised as ARGB1555. Light is folded into the texels (`nv1_hwbeta 1` restores the chip's beta path, which was black on the card); the beta clamp is a brightness floor on the chip, so `NV1_SetBetaClamp` is a no-op outside `NV1_SOFT`. Corrected quadratic midpoint weights. `VID_RestoreDesktop` passes through 640x480x8 and then uses `CDS_RESET`. Adds `nv1_test`, `nv1_bench` and `nv1_prof`, and chip error and buffer flip lines under `-diag`. Tested by the contributor on Windows 98 SE, Pentium 200 MMX, Diamond Edge 3D 1 MB.
+
+### Changed: much faster drawing (2026-12-31)
+
+**User-facing:** The game draws much faster. On a real NV1 with a Pentium 200 it went from about 5 to about 13 frames per second. It now skips things hidden behind walls, remembers walls it has already lit, and does far less work for each monster and item. This is also the work of Łukasz Zmysło. The DOS version has the same changes, but they have not been tried on a real card there yet.
+
+**Applies to:** All
+
+**Implementation:** Pull request 1, commits 4453b6a to f33ce1f; fps on map `start`: 5.3, 8.0, 9.7, 11.6, ~12.4, 13.1. Clipping only against crossed planes, and `NV1_Round` (`fistp`) instead of `__CHP`. Textures are kept as 8-bit palette indices with a light x palette table (`nv1_littable`), which also halves texture memory. Fans are submitted as quads; alias vertices are transformed once and convex triangle pairs share a patch (`nv1_aliasquads`). On Win95 texels are streamed straight into the FIFO (`nv1_stream`). The status bar is repainted only when needed (`nv1_fullsbar`). Occlusion uses a one bit per 2x2 pixel mask filled by a near-to-far BSP walk (`nv1_occlude`). Lit wall texels are cached in a fixed ring of 256 to 1024 KB (`nv1_surfcache`; always 256 KB on DOS, where `NV1_FreeKB` returns 0).
+
+### New: F8 shows how the NV1 draws the picture (2026-12-31)
+
+**User-facing:** Press F8 while playing to see how the NV1 builds the picture. The first press shows every piece the chip draws as a coloured shape, the second shows only the outlines, and the third goes back to normal. If you already use F8 for something else, your setting is kept. Added by Łukasz Zmysło.
+
+**Applies to:** All
+
+**Implementation:** Pull request 1, commit 375e450. `nv1_wireframe` 0/1/2, cycled by the `nv1_wire` command, bound to F8 after the configs have run and only if F8 is unbound. Patches go through the normal QTM path with a generated texel pattern. Mode 2 turns occlusion off.
+
+### Fixed: torches showing through walls, and a stretched picture (2026-12-31)
+
+**User-facing:** Torches and other fixed decorations no longer show through walls. The picture is also no longer slightly stretched from top to bottom. Fixed by Łukasz Zmysło.
+
+**Applies to:** All
+
+**Implementation:** Pull request 1, commits bd13fe8 and af84325. `R_MarkSurfaces` now runs before `NV1_LinkEntitiesToLeaves`, because the marking pass is what adds static entities. The 3D view is confined to `r_refdef.vrect` instead of the full screen height (`nv1_viewrect`).
+
+### Internal: documentation caught up with the real hardware results (2026-12-31)
+
+**User-facing:** There is no change to the games. The project's documentation now covers the real hardware results and credits Łukasz Zmysło for them.
+
+**Implementation:** `README.md` (status, a real hardware section, thanks), `NV1Quake/README.md` (new cvars, phases, known issues) and `ISSUES.md`. Also corrected the claim that id's files are unmodified: four `WinQuake/` files have had `NV1_DIAG` hooks since v0.11. `VERSION` and `NV1QUAKE_VERSION` are 0.13. All three builds compile from the merged code; the emulated build plays `demo1` through.
+
+---
+
 ## v0.12
 
 ### New: clearer DOS start-up screen (2026-10-16)
